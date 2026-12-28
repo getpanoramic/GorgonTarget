@@ -2,6 +2,7 @@
 
 import asyncio
 import ntpath
+import posixpath
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
@@ -64,7 +65,7 @@ async def edit_roots(key, path=None, remove=None):
             default = 0 if default == pos else default - int(pos < default)
         else:
             if (
-                not ntpath.isabs(path)
+                not (posixpath.isabs(path) or (ntpath.splitdrive(path)[0] and ntpath.isabs(path)))
                 or ".." in path.replace(chr(92), "/").split("/")
                 or "|" in path
             ):

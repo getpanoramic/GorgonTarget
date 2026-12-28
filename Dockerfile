@@ -31,6 +31,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
 # Run as a non-privileged user for enhanced security
 RUN adduser -D appuser && mkdir -p /data && chown appuser /data
 ENV STATE_DB=/data/state.sqlite3
+VOLUME ["/data"]
 USER appuser
 
 # Standardized to 8888

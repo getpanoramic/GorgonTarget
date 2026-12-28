@@ -486,3 +486,18 @@ async def test_expired_deferred_search_is_not_a_success(proxy):
         await series.follow_up_search(c.headers["X-Api-Key"], 42, row)
     assert (await c.get("command/1")).json()["status"] == "failed"
     assert not any(path == "search/backlog" for _, path, _, _ in log)
+
+
+@pytest.mark.parametrize("path", ["/more", "C:/media", r"C:\media", r"\\server\share\TV"])
+async def test_absolute_root_paths(proxy, path):
+    c, _ = proxy
+    response = await c.post("rootfolder", json={"path": path})
+    assert response.status_code == 201
+    assert response.json()["path"] == path
+
+
+@pytest.mark.parametrize("path", ["more", "../more", "/tv/../more", r"C:relative", r"\relative"])
+async def test_reject_relative_roots(proxy, path):
+    c, log = proxy
+    assert (await c.post("rootfolder", json={"path": path})).status_code == 422
+    assert not any(method == "PATCH" for method, *_ in log)
