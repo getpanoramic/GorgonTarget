@@ -501,3 +501,35 @@ async def test_reject_relative_roots(proxy, path):
     c, log = proxy
     assert (await c.post("rootfolder", json={"path": path})).status_code == 422
     assert not any(method == "PATCH" for method, *_ in log)
+
+
+async def test_compact_collections_and_detail(proxy):
+    c, log = proxy
+    response = await c.get("series")
+    assert "statistics" not in response.json()[0]
+    await c.get("series/42")
+    await c.get("episode?seriesId=42")
+    for _, path, _, params in log:
+        if path in ("series", "series/tvdb42/episodes"):
+            assert params["detailed"] == "false"
+        if path == "series/tvdb42":
+            assert params["detailed"] == "true"
+
+
+async def test_discovered_profiles(proxy):
+    c, _ = proxy
+    show = {
+        "id": {"tvdb": 42},
+        "title": "Sample",
+        "config": {"qualities": {"allowed": [4], "preferred": [4]}},
+    }
+    with patch("gorgontarget.routes.series.MedusaClient.get_all_series", return_value=[show]):
+        profile_id = (await c.get("series")).json()[0]["qualityProfileId"]
+        assert profile_id > 1
+        assert (await c.get("series")).json()[0]["qualityProfileId"] == profile_id
+    path = f"qualityprofile/{profile_id}"
+    row = (await c.get(path)).json()
+    assert row["readOnly"] and row["items"][0]["preferred"]
+    assert (await c.delete(path)).status_code == 409
+    assert (await c.get(path, headers={"X-Api-Key": "other"})).status_code == 404
+    assert (await c.post("qualityprofile", json=dict(row, name="copy"))).json()["id"] == 2

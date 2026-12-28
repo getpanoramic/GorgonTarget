@@ -25,6 +25,8 @@ auth = Depends(get_medusa_key)
 def translate(show, available):
     sid = series_id(slug_of(show))
     obj = MedusaTranslator.to_sonarr_series(show)
+    if "seasonCount" not in show:
+        obj.pop("statistics", None)
     cfg = show.get("config", {})
     q = cfg.get("qualities", {})
 
@@ -59,7 +61,7 @@ async def get_media_cover(series_id: int, asset_file: str, key: str = auth):
 
 async def core_all_series(api_key):
     shows = await MedusaClient(api_key).get_all_series()
-    available = profiles(api_key, await config(api_key))
+    available = profiles(api_key, await config(api_key), shows)
     return [translate(s, available) for s in shows]
 
 
@@ -116,7 +118,7 @@ async def series_lookup(request: Request, term: str, language: str = "", key: st
 @router.get("/api/v3/series/{id}")
 async def get_single_series(request: Request, id: int, key: str = auth):
     show = await MedusaClient(key).get_series_by_id(id)
-    return apply_absolute_urls(translate(show, profiles(key, await config(key))), request)
+    return apply_absolute_urls(translate(show, profiles(key, await config(key), [show])), request)
 
 
 @router.get("/api/v3/series/{series_id}/folder")
@@ -206,7 +208,7 @@ async def create(body, key, data, background):
             raise
         if (body.addOptions or {}).get("searchForMissingEpisodes"):
             await api(key, "PUT", "search/backlog", json={"showSlug": slug_of(show)})
-        return translate(show, profiles(key, await config(key)))
+        return translate(show, profiles(key, await config(key), [show]))
     pending = {"tvdbId": body.tvdbId, "status": "queued"}
     if (body.addOptions or {}).get("searchForMissingEpisodes"):
         from ..backend import save

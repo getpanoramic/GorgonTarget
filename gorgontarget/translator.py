@@ -91,11 +91,9 @@ class MedusaTranslator:
                     "statistics": {
                         "nextAiring": None,
                         "previousAiring": None,
-                        "episodeFileCount": ep_count,
                         "episodeCount": ep_count,
                         "totalEpisodeCount": ep_count,
                         "sizeOnDisk": 0,
-                        "percentOfEpisodes": 100.0,
                         "releaseGroups": [],
                     },
                     "images": [],
@@ -138,11 +136,9 @@ class MedusaTranslator:
             "seasons": seasons,
             "statistics": {
                 "seasonCount": len(seasons),
-                "episodeFileCount": total_episodes,
                 "episodeCount": total_episodes,
                 "totalEpisodeCount": total_episodes,
                 "sizeOnDisk": medusa_show.get("size", 0),
-                "percentOfEpisodes": 100.0,
             },
             "network": medusa_show.get("network", "Unknown"),
             "genres": medusa_show.get("genres", []),

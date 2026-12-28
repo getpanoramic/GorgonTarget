@@ -123,9 +123,40 @@ def profile(cfg, mask):
     }
 
 
-def profiles(key, cfg):
+def profiles(key, cfg, shows=()):
+    """Expose the actual per-series quality combinations as immutable templates."""
     mask = int(cfg.get("main", {}).get("showDefaults", {}).get("quality") or 0)
-    return [profile(cfg, mask), *records(key, "profile")]
+    available = [profile(cfg, mask), *records(key, "profile"), *records(key, "discovered")]
+    if not shows:
+        return available
+    signatures = {
+        tuple(
+            tuple(sorted(i["quality"]["id"] for i in p["items"] if i.get(flag)))
+            for flag in ("allowed", "preferred")
+        )
+        for p in available
+    }
+    valid = {int(q["value"]) for q in values(cfg)}
+    for show in shows:
+        quality = show.get("config", {}).get("qualities")
+        if not quality:
+            continue
+        signature = tuple(tuple(sorted(quality.get(k) or [])) for k in ("allowed", "preferred"))
+        if signature in signatures or any(q not in valid for group in signature for q in group):
+            continue
+        mask = 0
+        for index, group in enumerate(signature):
+            for value in group:
+                mask |= value << (16 * index)
+        ident = 1000000000 + stable(f"quality:{mask}") % 1000000000
+        if any(p["id"] == ident for p in available):
+            raise HTTPException(409, "Ambiguous quality profile")
+        row = profile(cfg, mask)
+        name = f"Medusa {mask:08X}" if mask else "Medusa (no qualities selected)"
+        row.update(id=ident, name=name, readOnly=True)
+        available.append(save(key, "discovered", row))
+        signatures.add(signature)
+    return available
 
 
 def quality(key, cfg, ident):
@@ -171,8 +202,8 @@ async def write_profile(key, body, ident=None):
         old = profiles(key, cfg)
         if ident is not None:
             one(old, ident)
-            if ident == 1:
-                raise HTTPException(409, "Medusa default is read-only")
+            if ident == 1 or ident >= 1000000000:
+                raise HTTPException(409, "Medusa source profile is read-only")
         if not body.name.strip() or any(
             p["id"] != ident and p["name"].casefold() == body.name.casefold() for p in old
         ):
@@ -195,7 +226,11 @@ async def write_profile(key, body, ident=None):
             if body.upgradeAllowed and (item.preferred or i == body.cutoff):
                 mask |= i << 16
         p = profile(cfg, mask)
-        p.update(id=ident or max(i["id"] for i in old) + 1, name=body.name, cutoff=body.cutoff)
+        p.update(
+            id=ident or max(i["id"] for i in old if i["id"] < 1000000000) + 1,
+            name=body.name,
+            cutoff=body.cutoff,
+        )
         return save(key, "profile", p)
 
 
@@ -213,7 +248,7 @@ async def update_profile(id: int, body: Profile, key: str = auth):
 async def delete_profile(id: int, key: str = auth):
     async with lock:
         one(await list_profiles(key), id)
-        if id == 1:
-            raise HTTPException(409, "Medusa default is read-only")
+        if id == 1 or id >= 1000000000:
+            raise HTTPException(409, "Medusa source profile is read-only")
         forget(key, "profile", id)
     return Response(status_code=204)

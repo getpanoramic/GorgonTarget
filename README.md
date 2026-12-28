@@ -37,10 +37,10 @@ Replace the example Medusa hostname with one reachable from the container. A sin
 
 | Area | Support and constraints |
 | --- | --- |
-| Series | Paged library reads, TVDB title lookup, addition, import from explicit paths, individual and bulk edits and removals. tvdb:ID checks tracked series first. External numeric results depend on Medusa search. |
+| Series | Compact paged library reads, expanded individual series, TVDB title lookup, addition, import from explicit paths, individual and bulk edits and removals. tvdb:ID checks tracked series first. External numeric results depend on Medusa search. |
 | Creation | Use tvdbId, qualityProfileId and rootFolderPath. profileId remains accepted. Creation returns 201 after confirmation or 202 with a Location to poll. A requested deferred search retries for up to 60 seconds in-process. Restarting interrupts that retry. |
 | Folders | GET, POST and DELETE update main.rootDirs and preserve the default where possible. Changes affect Medusa globally. Moving files is unsupported. |
-| Quality | Profile 1 reads the Medusa default. Custom profiles are local templates using Medusa quality IDs. Use /api/v3/qualityprofile/schema to select qualities. Changing a template does not update existing series. Unmatched quality sets report profile ID 0. |
+| Quality | Profile 1 reads the Medusa default. Custom profiles are local templates using Medusa quality IDs. Use /api/v3/qualityprofile/schema to select qualities. Changing a template does not update existing series. Reading series discovers additional Medusa quality combinations as read-only profiles. An empty set cannot be used to add a series. |
 | Episodes | Reads by series, episode ID and file ID. IDs are derived from series and episode coordinates. Old cached IDs may require a client refresh. Cold lookups can scan the library. |
 | Monitoring | Series monitoring inverts paused. Episode toggles change Wanted to Skipped or Skipped/ Ignored to Wanted. Protected states and existing files return 409 for conflicting changes. Partial batches return 207 with per-item results. |
 | Files | Read metadata derived from Medusa episode files. Episodes sharing a path share a file ID. File-only deletion, including bulk deletion, returns 501. |

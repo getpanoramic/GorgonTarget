@@ -15,7 +15,7 @@ class MedusaClient:
         return await config(self.api_key)
 
     async def get_all_series(self):
-        shows = await pages(self.api_key, "series", detailed="true")
+        shows = await pages(self.api_key, "series", detailed="false")
         remember_shows(self.api_key, shows)
         return shows
 
@@ -25,7 +25,7 @@ class MedusaClient:
 
     async def get_episodes(self, target_id):
         slug = slug_for(self.api_key, target_id)
-        return await pages(self.api_key, f"series/{slug}/episodes", detailed="true")
+        return await pages(self.api_key, f"series/{slug}/episodes", detailed="false")
 
     async def get_raw_logs(self):
         return await api(self.api_key, "GET", "log", params={"raw": "true"})
