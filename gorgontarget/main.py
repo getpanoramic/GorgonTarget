@@ -10,6 +10,7 @@ from .routes import (
     config,
     episodes,
     history,
+    hub,
     library,
     queue,
     series,
@@ -77,6 +78,7 @@ app.include_router(blocklist.router)
 app.include_router(config.router)
 app.include_router(queue.router)
 app.include_router(calendar.router)
+app.include_router(hub.router)
 
 
 @app.get("/")
