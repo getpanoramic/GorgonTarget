@@ -1,255 +1,368 @@
-from fastapi import APIRouter, Depends, Request, Query, HTTPException
-from typing import Optional, List
-from ..utils import async_client, get_medusa_key, medusa_headers, extract_clean_integer_id, extract_clean_year, build_sonarr_images, apply_absolute_urls, logger, SERIES_ID_MAP
-from ..models import SonarrAddSeries
-from ..cache import series_map_cache
-from ..translator import MedusaTranslator
-from ..client import MedusaClient
+import asyncio
+import ntpath
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+)
 from fastapi.responses import JSONResponse
-import os
+from pydantic import AliasChoices, BaseModel, Field, PositiveInt
 
-from fastapi.responses import StreamingResponse
-import re
-
-# ...
+from ..backend import api, config, request, series_id, slug_for, slug_of
+from ..client import MedusaClient
+from ..translator import MedusaTranslator
+from ..utils import apply_absolute_urls, build_sonarr_images, get_medusa_key
+from .library import profiles, quality, roots
 
 router = APIRouter()
+auth = Depends(get_medusa_key)
+
+
+def translate(show, available):
+    sid = series_id(slug_of(show))
+    obj = MedusaTranslator.to_sonarr_series(show)
+    cfg = show.get("config", {})
+    q = cfg.get("qualities", {})
+
+    def matches(p):
+        return all(
+            set(q.get(k, [])) == {i["quality"]["id"] for i in p["items"] if i.get(flag)}
+            for k, flag in (("allowed", "allowed"), ("preferred", "preferred"))
+        )
+
+    obj.update(
+        id=sid,
+        tvdbId=show.get("externals", {}).get("tvdb")
+        or (sid if slug_of(show).startswith("tvdb") else 0),
+        qualityProfileId=next((p["id"] for p in available if matches(p)), 0),
+        rootFolderPath=cfg.get("rootDir") or ntpath.dirname(obj["path"] or ""),
+        seasonFolder=cfg.get("seasonFolders", False),
+        images=build_sonarr_images(sid),
+        remotePoster=f"/mediacover/{sid}/poster-500.jpg",
+    )
+    return obj
+
 
 @router.get("/api/v3/mediacover/{series_id}/{asset_file}")
 @router.get("/mediacover/{series_id}/{asset_file}")
-async def get_media_cover(
-    series_id: str, 
-    asset_file: str, 
-    api_key: Optional[str] = Query(None)
-):
-    """
-    Catches image proxy requests. Accepts API key as a query parameter 
-    to properly authenticate with the Medusa backend.
-    """
-    effective_key = api_key or os.getenv("DEFAULT_MEDUSA_API_KEY", "")
-    
-    # Handle the "-500-500" suffix in the filename by stripping it
-    clean_asset = re.sub(r'-500-500\.', '.', asset_file)
-    
-    asset_lower = clean_asset.lower()
-    
-    # Asset mapping
-    medusa_asset_type = "poster"
-    if "banner" in asset_lower:
-        medusa_asset_type = "banner"
-    elif "fanart" in asset_lower:
-        medusa_asset_type = "fanart"
-    elif "poster" in asset_lower:
-        medusa_asset_type = "poster"
-
-    # Resolve the series slug from the cache
-    slug = await series_map_cache.get(f"map_{series_id}") or series_id
-    
-    # Ensure slug is a string
-    slug = str(slug)
-
-    # Ensure slug is formatted correctly (Medusa expects 'tvdb...' or similar)
-    # Only add 'tvdb' if it's purely numeric
-    if slug.isdigit():
-        slug = f"tvdb{slug}"
-    # If it already has a known prefix (e.g., tvmaze, imdb), leave it
-    elif not any(slug.startswith(prefix) for prefix in ["tvdb", "tvmaze", "imdb", "tmdb"]):
-         # Fallback if it's not a digit but lacks a prefix
-         slug = f"tvdb{slug}"
+async def get_media_cover(series_id: int, asset_file: str, key: str = auth):
+    asset = asset_file.split("-")[0].split(".")[0]
+    if asset not in {"poster", "banner", "fanart"}:
+        raise HTTPException(404, "Unknown artwork")
+    r = await request(key, "GET", f"/api/v2/series/{slug_for(key, series_id)}/asset/{asset}")
+    return Response(r.content, media_type=r.headers.get("content-type", "image/jpeg"))
 
 
-    # Construct the URL dynamically using the configured MEDUSA_URL
-    target_url = f"/api/v2/series/{slug}/asset/{medusa_asset_type}?api_key={effective_key}"
-    logger.debug(f"Proxying visual cover asset: {medusa_asset_type} for series {series_id} (slug: {slug})")
+async def core_all_series(api_key):
+    shows = await MedusaClient(api_key).get_all_series()
+    available = profiles(api_key, await config(api_key))
+    return [translate(s, available) for s in shows]
 
-    try:
-        # Fetch using shared async_client
-        response = await async_client.get(target_url)
-        if response.status_code == 200:
-            return StreamingResponse(
-                response.iter_bytes(), 
-                media_type=response.headers.get("content-type", "image/jpeg")
-            )
-        else:
-            logger.debug(f"Medusa returned status {response.status_code} for {target_url}")
-            
-    except Exception as e:
-        logger.debug(f"Failed to pull image proxy: {str(e)}")
-
-    transparent_pixel = b'\x47\x49\x46\x38\x39\x61\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b'
-    return StreamingResponse(iter([transparent_pixel]), media_type="image/gif")
-
-
-async def core_all_series(api_key: str):
-    # This was a core implementation helper function, needs to be imported or refactored.
-    # Moving it to utils or keeping it in main?
-    # I'll keep it here for now or put in utils. Let's put in utils.
-    from ..cache import series_list_cache
-    cached = await series_list_cache.get("all_series")
-    if cached:
-        logger.debug("Returning cached translated series dataset.")
-        return cached
-
-    client = MedusaClient(api_key)
-    medusa_shows = await client.get_all_series()
-    
-    sonarr_shows = []
-    for show in medusa_shows:
-        series_obj = MedusaTranslator.to_sonarr_series(show, api_key=api_key)
-        
-        # Validation: Ensure critical fields exist
-        if not series_obj.get("title"):
-            logger.error(f"DEBUG: Found show with None title: {show}")
-            series_obj["title"] = "Unknown Show"
-            
-        logger.debug(f"Translating show: {series_obj.get('title')}, images: {series_obj.get('images')}")
-        sonarr_shows.append(series_obj)
-
-    logger.debug(f"OUTBOUND DATASET: Sent {len(sonarr_shows)} series objects with full image specifications.")
-    await series_list_cache.set("all_series", sonarr_shows)
-    return sonarr_shows
 
 @router.get("/api/series/")
 @router.get("/api/v3/series/")
-async def get_all_series_trailing_slash(request: Request, api_key: str = Depends(get_medusa_key)):
-    return await get_all_series_v2(request, api_key)
-
 @router.get("/api/series")
 @router.get("/api/v3/series")
-async def get_all_series_v2(request: Request, api_key: str = Depends(get_medusa_key)):
-    user_agent = request.headers.get("user-agent", "unknown")
-    logger.debug(f"User-Agent: {user_agent}")
-    data = await core_all_series(api_key)
-    return apply_absolute_urls(data, request)
+async def get_all_series_v2(request: Request, tvdbId: int | None = None, key: str = auth):
+    rows = await core_all_series(key)
+    return apply_absolute_urls(
+        [r for r in rows if tvdbId is None or tvdbId == r["tvdbId"]], request
+    )
+
 
 @router.get("/api/v3/series/lookup")
-async def series_lookup(request: Request, term: Optional[str] = Query(None), api_key: str = Depends(get_medusa_key)):
-    if not term: return []
-    clean_term = term.replace("tvdb:", "").strip() 
-    try:
-        res = await async_client.get("/api/v2/series/lookup", params={"q": clean_term, "indexer": "tvdb"}, headers=medusa_headers(api_key))
-        if res.status_code != 200: return []
-        data = [{
-            "title": item.get("title"),
-            "tvdbId": extract_clean_integer_id(item),
-            "imdbId": item.get("ids", {}).get("imdb", ""),
-            "images": build_sonarr_images(extract_clean_integer_id(item), api_key=api_key),
-            "alternateTitles": [],
-            "genres": [],
-            "seriesType": "standard",
-            "overview": item.get("overview"),
-            "year": extract_clean_year(item),
-            "remotePoster": f"/api/v3/mediacover/{extract_clean_integer_id(item)}/poster-500.jpg",
-            "added": "2026-01-01T00:00:00Z",
-        } for item in res.json()]
-        return apply_absolute_urls(data, request)
-    except Exception:
-        return []
+async def series_lookup(request: Request, term: str, language: str = "", key: str = auth):
+    prefix, sep, number = term.strip().partition(":")
+    by_id = sep and prefix.lower() == "tvdb" and number.isdigit()
+    if by_id:
+        try:
+            return [await get_single_series(request, int(number), key)]
+        except HTTPException as e:
+            if e.status_code != 404:
+                raise
+        term = number
+    data = await api(
+        key,
+        "GET",
+        "internal/searchIndexersForShowName",
+        params={"query": term, "indexerId": 0, "language": language},
+    )
+    result = []
+    for name, index, url, ident, title, aired, network, folder, exists, *_ in data["results"]:
+        if str(name).lower() not in ("tvdb", "thetvdb", "thetvdb.com", "thetvdb.com (tvdb)"):
+            continue
+        sid = int(ident)
+        if by_id and sid != int(number):
+            continue
+        result.append(
+            dict(
+                id=sid if exists else 0,
+                title=title,
+                tvdbId=sid,
+                network=network,
+                year=int(aired[:4]) if aired and aired[:4].isdigit() else 0,
+                seriesType="standard",
+                images=build_sonarr_images(sid) if exists else [],
+                seasons=[],
+            )
+        )
+    return apply_absolute_urls(result, request)
 
-@router.get("/api/v3/series/{series_id}")
-async def get_single_series(request: Request, series_id: int, api_key: str = Depends(get_medusa_key)):
-    if series_id == 0:
-        return {"id": 0, "title": "Initialization Stub", "tvdbId": 0, "year": 0, "imdbId": "", "images": [], "alternateTitles": [], "genres": [], "seriesType": "standard", "path": "/tv", "monitored": False, "added": "2026-07-16T12:01:19.954Z", "seasons": [], "statistics": {"seasonCount": 0, "episodeFileCount": 0, "episodeCount": 0, "totalEpisodeCount": 0, "sizeOnDisk": 0}}
-    
-    client = MedusaClient(api_key)
-    show = await client.get_series_by_id(series_id)
-    if not show:
-        raise HTTPException(status_code=404, detail="Series not found")
-        
-    # Build comprehensive SeriesResource
-    series_dict = {
-        "id": series_id,
-        "title": show.get("title", "Unknown"),
-        "alternateTitles": [],
-        "sortTitle": show.get("title", "").lower(),
-        "status": "continuing",
-        "ended": False,
-        "profileName": "Medusa Profile",
-        "overview": show.get("overview", ""),
-        "nextAiring": None,
-        "previousAiring": None,
-        "network": "Medusa",
-        "airTime": None,
-        "images": build_sonarr_images(series_id, api_key),
-        "originalLanguage": {"id": 1, "name": "English"},
-        "remotePoster": None,
-        "seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 0, "episodeCount": 0, "totalEpisodeCount": 0, "sizeOnDisk": 0, "percentOfEpisodes": 0}, "images": []}],
-        "year": extract_clean_year(show),
-        "path": show.get("location", "/tv"),
-        "qualityProfileId": 1,
-        "seasonFolder": True,
-        "monitored": True,
-        "monitorNewItems": "all",
-        "useSceneNumbering": False,
-        "runtime": 30,
-        "tvdbId": series_id,
-        "tvRageId": 0,
-        "tvMazeId": 0,
-        "tmdbId": 0,
-        "firstAired": None,
-        "lastAired": None,
-        "seriesType": "standard",
-        "cleanTitle": show.get("title", "").lower(),
-        "imdbId": "",
-        "titleSlug": show.get("title", "").lower().replace(" ", "-"),
-        "rootFolderPath": "/tv",
-        "folder": show.get("title", ""),
-        "certification": None,
-        "genres": [],
-        "tags": [],
-        "added": "2026-07-16T12:01:19.954Z",
-        "addOptions": {"ignoreEpisodesWithFiles": True, "ignoreEpisodesWithoutFiles": True, "monitor": "all", "searchForMissingEpisodes": True, "searchForCutoffUnmetEpisodes": True},
-        "ratings": {"votes": 0, "value": 0.0},
-        "statistics": {"seasonCount": 1, "episodeFileCount": 0, "episodeCount": 0, "totalEpisodeCount": 0, "sizeOnDisk": 0, "percentOfEpisodes": 0},
-        "episodesChanged": False
-    }
-        
-    logger.debug(f"Returning series details for {series_id}")
-    return apply_absolute_urls(series_dict, request)
 
-@router.post("/api/v3/series")
-async def add_series(payload: SonarrAddSeries, api_key: str = Depends(get_medusa_key)):
-    medusa_payload = {
-        "config": {"location": f"{payload.rootFolderPath}/{payload.title}", "qualities": [], "paused": not payload.monitored},
-        "ids": {"tvdb": payload.tvdbId},
-        "selectedIndexer": "tvdb"
-    }
+@router.get("/api/v3/series/{id}")
+async def get_single_series(request: Request, id: int, key: str = auth):
+    show = await MedusaClient(key).get_series_by_id(id)
+    return apply_absolute_urls(translate(show, profiles(key, await config(key))), request)
+
+
+@router.get("/api/v3/series/{series_id}/folder")
+async def series_folder(series_id: int, key: str = auth):
+    show = await MedusaClient(key).get_series_by_id(series_id)
+    return show["config"]["location"]
+
+
+class NewSeries(BaseModel):
+    tvdbId: PositiveInt
+    qualityProfileId: PositiveInt = Field(
+        validation_alias=AliasChoices("qualityProfileId", "profileId")
+    )
+    rootFolderPath: str | None = None
+    path: str | None = None
+    monitored: bool = True
+    seasonFolder: bool = True
+    addOptions: dict | None = None
+    seriesType: str = "standard"
+
+
+def payload(body, key, cfg):
+    root = body.rootFolderPath or ntpath.dirname(body.path or "")
+    if root not in roots(cfg):
+        raise HTTPException(422, "Unknown root folder")
+    options = dict(
+        rootDir=root,
+        quality=quality(key, cfg, body.qualityProfileId),
+        paused=not body.monitored,
+        seasonFolders=body.seasonFolder,
+        anime=body.seriesType == "anime",
+    )
+    if body.path:
+        if ntpath.dirname(body.path) != root or ntpath.basename(body.path) in ("", ".", ".."):
+            raise HTTPException(422, "Series path must be directly under the selected folder")
+        options["showDir"] = body.path
+    return {"id": {"tvdb": body.tvdbId}, "options": options}
+
+
+async def follow_up_search(key, ident, task):
+    """Wait for an accepted addition before dispatching its requested search."""
+    from ..backend import transition
+    from .command import now
+
+    ident_task = task["id"]
+    expected = "queued"
     try:
-        res = await async_client.post("/api/v2/series", json=medusa_payload, headers=medusa_headers(api_key))
-        if res.status_code in [200, 201]:
-            new_show = res.json()
-            clean_id = extract_clean_integer_id(new_show)
-            # SERIES_ID_MAP is a global in main.py, I might need to import it or make it accessible
-            # Assuming I can import it.
-            from ..utils import SERIES_ID_MAP
-            SERIES_ID_MAP[int(clean_id)] = f"tvdb{payload.tvdbId}"
-            return {
-                "id": int(clean_id),
-                "title": payload.title,
-                "tvdbId": payload.tvdbId,
-                "imdbId": "",
-                "year": 0,
-                "images": build_sonarr_images(int(clean_id), api_key=api_key),
-                "alternateTitles": [],
-                "genres": [],
-                "seriesType": "standard",
-                "path": medusa_payload["config"]["location"],
-                "monitored": payload.monitored,
-                "profileId": payload.profileId,
-                "added": "2026-01-01T00:00:00Z",
-            }
-        return JSONResponse(status_code=res.status_code, content=res.json())
-    except Exception as e:
-        return JSONResponse(status_code=502, content={"error": str(e)})
+        for pause in (1, 2, 4, 8, 15, 30):
+            await asyncio.sleep(pause)
+            try:
+                show = await MedusaClient(key).get_series_by_id(ident)
+            except HTTPException as error:
+                if error.status_code != 404:
+                    raise
+                continue
+            slug = slug_of(show)
+            if not transition(key, ident_task, "queued", status="started", started=now()):
+                return
+            expected = "started"
+            response = await request(key, "PUT", "/api/v2/search/backlog", json={"showSlug": slug})
+            if response.status_code != 202:
+                raise HTTPException(502, "Unexpected search response")
+            transition(key, ident_task, expected, message="Search accepted", responses=[202])
+            return
+        raise HTTPException(504, "Series not visible within 60 seconds")
+    except HTTPException as exc:
+        transition(
+            key,
+            ident_task,
+            expected,
+            status="failed",
+            result="failure",
+            message=exc.detail,
+            ended=now(),
+        )
+
+
+async def create(body, key, data, background):
+    await api(key, "POST", "series", json=data)
+    for delay in (0, 0.25, 0.75):
+        await asyncio.sleep(delay)
+        try:
+            show = await MedusaClient(key).get_series_by_id(body.tvdbId)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue
+            raise
+        if (body.addOptions or {}).get("searchForMissingEpisodes"):
+            await api(key, "PUT", "search/backlog", json={"showSlug": slug_of(show)})
+        return translate(show, profiles(key, await config(key)))
+    pending = {"tvdbId": body.tvdbId, "status": "queued"}
+    if (body.addOptions or {}).get("searchForMissingEpisodes"):
+        from ..backend import save
+        from .command import now
+
+        task = save(
+            key,
+            "command",
+            dict(
+                name="SeriesSearch",
+                body={"seriesId": body.tvdbId},
+                queued=now(),
+                status="queued",
+                result="unknown",
+            ),
+            create=True,
+        )
+        pending["commandId"] = task["id"]
+        background.add_task(follow_up_search, key, body.tvdbId, task)
+    return pending
+
+
+@router.post("/api/v3/series", status_code=201)
+async def add_series(body: NewSeries, background: BackgroundTasks, key: str = auth):
+    row = await create(body, key, payload(body, key, await config(key)), background)
+    if "id" not in row:
+        return JSONResponse(
+            row, status_code=202, headers={"Location": f"/api/v3/series/{body.tvdbId}"}
+        )
+    return row
+
+
+@router.post("/api/v3/series/import")
+async def import_series(body: list[NewSeries], background: BackgroundTasks, key: str = auth):
+    if (
+        not body
+        or any(not item.path for item in body)
+        or len({item.tvdbId for item in body}) != len(body)
+    ):
+        raise HTTPException(422, "Select distinct series with existing folders")
+    cfg = await config(key)
+    prepared = [payload(item, key, cfg) for item in body]
+    return await batch(
+        [(item.tvdbId, (item, key, data, background)) for item, data in zip(body, prepared)], create
+    )
+
+
+async def batch(entries, fn):
+    result = []
+    failed = False
+    for ident, args in entries:
+        try:
+            result.append(await fn(*args))
+        except HTTPException as e:
+            failed = True
+            result.append({"id": ident, "error": e.detail, "statusCode": e.status_code})
+    return JSONResponse(
+        result,
+        status_code=207
+        if failed
+        else 202
+        if any(r.get("status") == "queued" for r in result)
+        else 200,
+    )
+
+
+class Changes(BaseModel):
+    monitored: bool | None = None
+    qualityProfileId: PositiveInt | None = None
+    seasonFolder: bool | None = None
+    path: str | None = None
+    rootFolderPath: str | None = None
+    moveFiles: bool = False
+
+
+class Editor(Changes):
+    seriesIds: list[PositiveInt] = Field(min_length=1)
+
+
+async def edit(ident, body, key, cfg):
+    client = MedusaClient(key)
+    current = await client.get_series_by_id(ident)
+    patch = {}
+    if body.moveFiles:
+        raise HTTPException(501, "Moving files is not supported")
+    if body.monitored is not None:
+        patch["paused"] = not body.monitored
+    if body.seasonFolder is not None:
+        patch["seasonFolders"] = body.seasonFolder
+    if body.qualityProfileId:
+        patch["qualities"] = quality(key, cfg, body.qualityProfileId)
+    if body.path or body.rootFolderPath:
+        path = body.path or body.rootFolderPath.rstrip("/" + chr(92)) + "/" + ntpath.basename(
+            current["config"]["location"]
+        )
+        if ntpath.dirname(path) not in roots(cfg) or ntpath.basename(path) in ("", ".", ".."):
+            raise HTTPException(422, "Unknown destination")
+        patch["location"] = path
+    if not patch:
+        raise HTTPException(422, "No supported changes")
+    await api(key, "PATCH", "series/" + slug_of(current), json={"config": patch})
+    show = await client.get_series_by_id(ident)
+
+    def applied(k, v):
+        actual = show["config"].get(k)
+        if k == "qualities":
+            return all(
+                sorted((actual or {}).get(name, [])) == sorted(items) for name, items in v.items()
+            )
+        return actual == v
+
+    if not all(applied(k, v) for k, v in patch.items()):
+        raise HTTPException(502, "Medusa did not apply all changes")
+    return translate(show, profiles(key, cfg))
+
 
 @router.put("/api/v3/series/editor")
-async def edit_series_bulk(seriesIds: List[int] = Query(...), monitored: Optional[bool] = None, api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"Bulk edit requested for series IDs: {seriesIds}, monitored={monitored}")
-    # TODO: Implement bulk editing by looping through seriesIds and calling Medusa PATCH API
-    return {"status": "success", "message": "Bulk edit initiated"}
+async def edit_series_bulk(body: Editor, key: str = auth):
+    cfg = await config(key)
+    return await batch([(i, (i, body, key, cfg)) for i in dict.fromkeys(body.seriesIds)], edit)
 
-@router.put("/api/v3/episode/monitor")
-async def monitor_episodes_bulk(episodeIds: List[int] = Query(...), monitored: bool = True, api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"Bulk monitor toggle requested for episode IDs: {episodeIds}, monitored={monitored}")
-    # TODO: Implement bulk monitoring toggle
-    return [{"id": id, "monitored": monitored} for id in episodeIds]
+
+@router.put("/api/v3/series/{id}")
+async def edit_series(id: int, body: Changes, moveFiles: bool = False, key: str = auth):
+    if moveFiles:
+        raise HTTPException(501, "Moving files is not supported")
+    return await edit(id, body, key, await config(key))
+
+
+class Removal(BaseModel):
+    seriesIds: list[PositiveInt] = Field(min_length=1)
+    deleteFiles: bool = False
+    addImportListExclusion: bool = False
+
+
+async def remove(ident, key, files):
+    await api(
+        key, "DELETE", "series/" + slug_for(key, ident), params={"remove-files": str(files).lower()}
+    )
+    return {"id": ident}
+
+
+@router.delete("/api/v3/series/editor")
+async def remove_many(body: Removal, key: str = auth):
+    if body.addImportListExclusion:
+        raise HTTPException(501, "Import exclusions not supported")
+    return await batch(
+        [(i, (i, key, body.deleteFiles)) for i in dict.fromkeys(body.seriesIds)], remove
+    )
+
+
+@router.delete("/api/v3/series/{id}", status_code=204)
+async def remove_series(
+    id: int, deleteFiles: bool = False, addImportListExclusion: bool = False, key: str = auth
+):
+    if addImportListExclusion:
+        raise HTTPException(501, "Import exclusions not supported")
+    await remove(id, key, deleteFiles)
+    return Response(status_code=204)

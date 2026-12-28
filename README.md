@@ -1,82 +1,64 @@
-# GorgonTarget 🐍🎯
+# GorgonTarget
 
-A lightweight, asynchronous translation proxy that acts as a bridge between the **Sonarr v3 API** and a **PyMedusa** backend. 
+GorgonTarget translates a subset of Sonarr v3 requests into PyMedusa v2 operations. This working version targets the Medusa handlers at revision a78bff2. The tests use simulated upstream responses.
 
-`GorgonTarget` intercepts API calls from modern ecosystem tools (like request managers, dashboard widgets, or subtitle downloaders) that natively expect a Sonarr instance, translates the data schema, and routes them seamlessly into PyMedusa's modern v2 REST API.
+## Run locally
 
----
+Use Python 3.11 or later. Set MEDUSA_URL to the Medusa base URL without /api/v2. Supply the Medusa key in the X-Api-Key request header, including for artwork. Query keys remain accepted for older clients and can appear in access logs. Disable access logging at the proxy and any reverse proxy if those clients are used.
 
-## 🚀 Features
+    python -m pip install -r requirements.txt
+    python -m uvicorn gorgontarget.main:app --host 127.0.0.1 --port 8888 --workers 1 --no-access-log
 
-* **Ultra-Lightweight & Fast:** Built entirely on Python **FastAPI** and **Uvicorn** using non-blocking asynchronous networking via `httpx`.
-* **Smart Schema Translation:** Transparently maps foundational data structures (Series search, lookups, calendars, and episode info) between both ecosystems.
-* **Robust Client Support:** Emulates system states, profiles, and storage configurations so modern applications remain fully functional.
-* **Production-Ready Docker Build:** Optimized for containerized deployments.
+Use /docs for the live route list. Restrict access to trusted clients. Series deletion accepts deleteFiles=true, which can permanently delete media. By default the proxy requests catalogue removal only.
 
----
+## Docker Compose
 
-## 🛠️ API Support Status
-
-GorgonTarget implements the necessary subset of the Sonarr v3 API to enable core functionality in popular client applications. Endpoints marked as "Not Implemented" are stubs or planned for future development.
-
-| Category | Endpoint | Status |
-| :--- | :--- | :--- |
-| **Core Media** | `/api/v3/series` | Implemented |
-| | `/api/v3/series/{id}` | Implemented |
-| | `/api/v3/series/lookup` | Implemented |
-| | `/api/v3/series/editor` | Implemented |
-| | `/api/v3/rootfolder` | Implemented |
-| **Episodes/Files**| `/api/v3/episode` | Implemented |
-| | `/api/v3/episode/{id}` | Implemented |
-| | `/api/v3/episode/monitor` | Implemented |
-| | `/api/v3/episodefile` | Implemented |
-| | `/api/v3/episodefile/{id}` | Not Implemented |
-| | `/api/v3/episodefile/bulk`| Not Implemented |
-| **Activity** | `/api/v3/queue` | Implemented |
-| | `/api/v3/queue/{id}` | Implemented |
-| | `/api/v3/queue/grabbed` | Not Implemented |
-| | `/api/v3/history` | Implemented |
-| | `/api/v3/history/series` | Implemented |
-| | `/api/v3/history/failed/{id}`| Implemented |
-| | `/api/v3/blocklist` | Implemented |
-| | `/api/v3/blocklist/{id}` | Implemented |
-| **Commands** | `/api/v3/command` | Implemented |
-| | `/api/v3/command/{id}` | Implemented |
-| **System** | `/api/v3/system/status` | Implemented |
-| | `/api/v3/health` | Implemented |
-| | `/api/v3/diskspace` | Implemented |
-| | `/api/v3/log` | Implemented |
-| | `/api/v3/log/file` | Implemented |
-| | `/api/v3/system/backup` | Implemented |
-| **Configuration** | `/api/v3/qualityprofile` | Implemented |
-| | `/api/v3/languageprofile` | Implemented |
-| | `/api/v3/delayprofile` | Implemented |
-| | `/api/v3/tag` | Implemented |
-| | `/api/v3/naming` | Implemented |
-| **Integrations**| `/api/v3/indexer` | Implemented |
-| | `/api/v3/downloadclient` | Implemented |
-| | `/api/v3/importlist` | Implemented |
-| | `/api/v3/notification` | Implemented |
-| | `/api/v3/remotepathmapping`| Implemented |
-
----
-
-## 🐳 Quick Start with Docker Compose
-
-Add the following service block to your deployment file:
+Build from this checkout. The named volume retains the SQLite database across container replacements.
 
 ```yaml
-version: '3.8'
-
 services:
   gorgontarget:
-    image: ghcr.io/getpanoramic/gorgontarget:latest
-    container_name: gorgontarget
+    build: .
     ports:
-      - "8888:8888"
+      - "127.0.0.1:8888:8888"
     environment:
-      - MEDUSA_URL=http://your-medusa-ip:8081
-      - MEDUSA_API_KEY=your_actual_medusa_api_key
-      - PROXY_API_KEY=generate_a_secure_proxy_token_here
+      MEDUSA_URL: http://medusa:8081
+      STATE_DB: /data/state.sqlite3
+    volumes:
+      - gorgon-state:/data
     restart: unless-stopped
+volumes:
+  gorgon-state:
 ```
+
+Replace the example Medusa hostname with one reachable from the container. A single worker is recommended. Outside Docker the default STATE_DB is ~/.gorgontarget/state.sqlite3. State is scoped by Medusa URL and key digest. Changing either creates a separate namespace. Protect and back up this file. It holds local profiles, identifier mappings, release references and command records. It does not store the API key.
+
+## API behaviour
+
+| Area | Support and constraints |
+| --- | --- |
+| Series | Paged library reads, TVDB title lookup, addition, import from explicit paths, individual and bulk edits and removals. tvdb:ID checks tracked series first. External numeric results depend on Medusa search. |
+| Creation | Use tvdbId, qualityProfileId and rootFolderPath. profileId remains accepted. Creation returns 201 after confirmation or 202 with a Location to poll. A requested deferred search retries for up to 60 seconds in-process. Restarting interrupts that retry. |
+| Folders | GET, POST and DELETE update main.rootDirs and preserve the default where possible. Changes affect Medusa globally. Moving files is unsupported. |
+| Quality | Profile 1 reads the Medusa default. Custom profiles are local templates using Medusa quality IDs. Use /api/v3/qualityprofile/schema to select qualities. Changing a template does not update existing series. Unmatched quality sets report profile ID 0. |
+| Episodes | Reads by series, episode ID and file ID. IDs are derived from series and episode coordinates. Old cached IDs may require a client refresh. Cold lookups can scan the library. |
+| Monitoring | Series monitoring inverts paused. Episode toggles change Wanted to Skipped or Skipped/ Ignored to Wanted. Protected states and existing files return 409 for conflicting changes. Partial batches return 207 with per-item results. |
+| Files | Read metadata derived from Medusa episode files. Episodes sharing a path share a file ID. File-only deletion, including bulk deletion, returns 501. |
+| Commands | RefreshSeries, RescanSeries, SeriesSearch, SeasonSearch, EpisodeSearch and selected scheduler operations. Accepted work stays started when Medusa exposes no correlated completion signal. Inspect status and result. Unknown IDs return 404. DELETE cancels a queued follow-up before dispatch. Once dispatched, cancellation returns 409. |
+| Calendar and history | Date filtering and series history with season and event filters. Calendar range is bounded by the Medusa schedule. Marking a historical event failed returns 501. |
+| Releases | Manual episode or season searches poll provider results for a limited time. POST requires a previously returned guid. The Medusa web action must accept the request and confirm success in JSON. |
+| Downloads | Optional qBittorrent adapter described below. No automatic fallback to internal Medusa queues. |
+| Other routes | Compatibility varies. Some legacy configuration and reporting responses remain static. OpenAPI registration is not a guarantee of feature parity. |
+
+## Optional qBittorrent adapter
+
+Configure QBIT_URL with the Web UI base URL and QBIT_CATEGORY with a dedicated Medusa TV category. Set QBIT_USERNAME and QBIT_PASSWORD through the process environment when authentication is required. Leave the URL or category unset to disable the adapter. Queue routes then return 501.
+
+Only torrents in the selected category are shown. Matching to episodes uses infoHash from recent Medusa history, so a transfer may have no episode metadata. DELETE removes the selected torrent from qBittorrent with deleteFiles=false. Blocklisting and category changes are unsupported. Any valid Medusa key can operate on this category. Use a dedicated category and trusted clients.
+
+## Tests
+
+    python -m pip install -r requirements.txt pytest pytest-asyncio
+    python -m pytest -q
+
+The contract tests use HTTPX MockTransport and a temporary SQLite database. Before deploying, verify creation, monitoring, command status, folder writes and queue actions with disposable data on the intended versions of both services.

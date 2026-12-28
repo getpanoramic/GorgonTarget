@@ -1,5 +1,7 @@
-from typing import List, Optional, Any, Dict
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel
+
 
 class CalendarEpisodeFile(BaseModel):
     id: int
@@ -8,13 +10,14 @@ class CalendarEpisodeFile(BaseModel):
     relativePath: Optional[str] = None
     path: Optional[str] = None
     size: int
-    dateAdded: str
+    dateAdded: Optional[str] = None
     quality: Dict[str, Any]
     customFormats: Optional[List[Dict[str, Any]]] = None
     customFormatScore: int
     releaseType: str
     mediaInfo: Optional[Dict[str, Any]] = None
     qualityCutoffNotMet: bool
+
 
 class CalendarSeries(BaseModel):
     id: int
@@ -36,6 +39,7 @@ class CalendarSeries(BaseModel):
     genres: Optional[List[str]] = None
     tags: Optional[List[int]] = None
     added: Optional[str] = None
+
 
 class CalendarEpisode(BaseModel):
     id: int

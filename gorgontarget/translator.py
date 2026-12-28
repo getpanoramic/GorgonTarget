@@ -1,16 +1,16 @@
-from typing import Dict, Any
-import sys
-from .models import SonarrSeries, SonarrEpisode, SonarrSystemStatus
-from .settings import settings
-from .utils import logger, format_date_to_iso
+from typing import Any, Dict
+
+from .models import SonarrEpisode
+from .utils import format_date_to_iso
+
 
 class MedusaTranslator:
     @staticmethod
     def extract_clean_integer_id(show_node: Dict[str, Any]) -> int:
         # Prioritize explicit unique identifiers from Medusa
         # Medusa episodes often have a 'tvdb' ID or a unique 'id'
-        priority_keys = ['tvdb', 'id', 'indexerId']
-        
+        priority_keys = ["tvdb", "id", "indexerId"]
+
         # If the input is a dictionary, check for these keys
         if isinstance(show_node, dict):
             for key in priority_keys:
@@ -18,14 +18,15 @@ class MedusaTranslator:
                     try:
                         val = show_node[key]
                         if isinstance(val, dict):
-                             # Check for specific keys or any numeric value in the dict
-                             for sub_val in val.values():
-                                 if isinstance(sub_val, int): return sub_val
-                             return int(val.get('id') or val.get('value') or 0)
+                            # Check for specific keys or any numeric value in the dict
+                            for sub_val in val.values():
+                                if isinstance(sub_val, int):
+                                    return sub_val
+                            return int(val.get("id") or val.get("value") or 0)
                         return int(val)
                     except (ValueError, TypeError):
                         continue
-        
+
         # Fallback to generic parsing for non-standard structures
         try:
             return int(show_node) if not isinstance(show_node, dict) else 0
@@ -47,9 +48,11 @@ class MedusaTranslator:
     @staticmethod
     def parse_size_to_bytes(size_str: str) -> int:
         try:
-            if not size_str: return 0
+            if not size_str:
+                return 0
             # Handle possible string representation of numbers or formatted strings
-            if isinstance(size_str, (int, float)): return int(size_str)
+            if isinstance(size_str, (int, float)):
+                return int(size_str)
             if " " in size_str:
                 val, unit = size_str.split()
                 val = float(val)
@@ -62,44 +65,43 @@ class MedusaTranslator:
     @classmethod
     def to_sonarr_series(cls, medusa_show: Dict[str, Any], api_key: str = "") -> Dict[str, Any]:
         medusa_id = cls.extract_clean_integer_id(medusa_show)
-        
+
         # Handle both the new structure (id dictionary) and the legacy structure (ids dictionary)
         ids_data = medusa_show.get("id", {})
         if not isinstance(ids_data, dict):
-             # Try legacy or raw ID
-             ids_data = medusa_show.get("ids", {"tvdb": medusa_id})
-        
+            # Try legacy or raw ID
+            ids_data = medusa_show.get("ids", {"tvdb": medusa_id})
+
         tvdb_id = ids_data.get("tvdb", medusa_id) if isinstance(ids_data, dict) else medusa_id
-        
-        imdb_info = medusa_show.get("imdbInfo", {})
+
         config = medusa_show.get("config", {})
         rating_data = medusa_show.get("rating", {}).get("imdb", {})
-        
+
         # Aggregate statistics from Medusa's seasonCount array
         seasons_data = medusa_show.get("seasonCount", [])
         total_episodes = sum(int(s.get("episodeCount", 0)) for s in seasons_data)
-        
+
         seasons = []
         for s in seasons_data:
             ep_count = int(s.get("episodeCount", 0))
-            seasons.append({
-                "seasonNumber": int(s.get("season", 0)),
-                "monitored": True,
-                "statistics": {
-                    "nextAiring": None,
-                    "previousAiring": None,
-                    "episodeFileCount": ep_count,
-                    "episodeCount": ep_count,
-                    "totalEpisodeCount": ep_count,
-                    "sizeOnDisk": 0,
-                    "percentOfEpisodes": 100.0,
-                    "releaseGroups": []
-                },
-                "images": []
-            })
+            seasons.append(
+                {
+                    "seasonNumber": int(s.get("season", 0)),
+                    "monitored": True,
+                    "statistics": {
+                        "nextAiring": None,
+                        "previousAiring": None,
+                        "episodeFileCount": ep_count,
+                        "episodeCount": ep_count,
+                        "totalEpisodeCount": ep_count,
+                        "sizeOnDisk": 0,
+                        "percentOfEpisodes": 100.0,
+                        "releaseGroups": [],
+                    },
+                    "images": [],
+                }
+            )
 
-        key_param = f"?api_key={api_key}" if api_key else ""
-        
         # Construct the series dictionary dynamically
         return {
             "id": medusa_id,
@@ -107,18 +109,32 @@ class MedusaTranslator:
             "tvdbId": tvdb_id,
             "tmdbId": medusa_show.get("externals", {}).get("tmdb", 0),
             "imdbId": str(medusa_show.get("externals", {}).get("imdb", "")),
-            "sortTitle": medusa_show.get("title", "").lower(),
-            "status": medusa_show.get("status", "Continuing").lower(),
+            "sortTitle": (medusa_show.get("title") or "").lower(),
+            "status": (medusa_show.get("status") or "unknown").lower(),
             "overview": medusa_show.get("plot", ""),
-            "year": medusa_show.get("year", {}).get("start", 0) if isinstance(medusa_show.get("year"), dict) else medusa_show.get("year", 0),
+            "year": medusa_show.get("year", {}).get("start", 0)
+            if isinstance(medusa_show.get("year"), dict)
+            else medusa_show.get("year", 0),
             "path": config.get("location", ""),
             "monitored": not config.get("paused", False),
             "images": [
-                {"coverType": "poster", "url": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg{key_param}", "remoteUrl": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg{key_param}"},
-                {"coverType": "banner", "url": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg{key_param}", "remoteUrl": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg{key_param}"},
-                {"coverType": "fanart", "url": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg{key_param}", "remoteUrl": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg{key_param}"}
+                {
+                    "coverType": "poster",
+                    "url": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
+                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
+                },
+                {
+                    "coverType": "banner",
+                    "url": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg",
+                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg",
+                },
+                {
+                    "coverType": "fanart",
+                    "url": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg",
+                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg",
+                },
             ],
-            "remotePoster": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg{key_param}",
+            "remotePoster": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
             "seasons": seasons,
             "statistics": {
                 "seasonCount": len(seasons),
@@ -126,17 +142,17 @@ class MedusaTranslator:
                 "episodeCount": total_episodes,
                 "totalEpisodeCount": total_episodes,
                 "sizeOnDisk": medusa_show.get("size", 0),
-                "percentOfEpisodes": 100.0
+                "percentOfEpisodes": 100.0,
             },
             "network": medusa_show.get("network", "Unknown"),
             "genres": medusa_show.get("genres", []),
             "ratings": {
                 "votes": int(rating_data.get("votes", 0)),
-                "value": float(rating_data.get("rating", 0.0))
+                "value": float(rating_data.get("rating", 0.0)),
             },
             "certification": "",
             "tags": [],
-            "added": "2026-01-01T00:00:00Z"
+            "added": "2026-01-01T00:00:00Z",
         }
 
     @classmethod
@@ -144,7 +160,7 @@ class MedusaTranslator:
         # 1. Determine state
         status = str(medusa_ep.get("status", "")).lower()
         has_file = status in ["downloaded", "snatched", "archived"]
-        
+
         # 2. Extract Data
         ep_id = cls.extract_clean_integer_id(medusa_ep)
         file_node = medusa_ep.get("file")
@@ -152,9 +168,9 @@ class MedusaTranslator:
         file_size = 0
         if isinstance(file_node, dict):
             location = file_node.get("location") or file_node.get("name")
-            file_size = cls.parse_size_to_bytes(file_node.get("size", "0 B"))
-        
-        # 3. Build Episode Object (using SonarrEpisode model if possible, 
+            file_size = cls.parse_size_to_bytes(str(file_node.get("size", "0 B")))
+
+        # 3. Build Episode Object (using SonarrEpisode model if possible,
         # but manual construction ensures strict adherence to provided schema)
         episode = {
             "id": ep_id,
@@ -167,7 +183,7 @@ class MedusaTranslator:
             "airDate": format_date_to_iso(medusa_ep.get("airDate")),
             "airDateUtc": format_date_to_iso(medusa_ep.get("airDate")),
             "lastSearchTime": None,
-            "runtime": 30, # Default
+            "runtime": 30,  # Default
             "finaleType": None,
             "overview": medusa_ep.get("description"),
             "episodeFile": None,
@@ -199,17 +215,17 @@ class MedusaTranslator:
                     "totalEpisodeCount": 0,
                     "sizeOnDisk": 0,
                     "releaseGroups": [],
-                    "percentOfEpisodes": 0.0
-                }
+                    "percentOfEpisodes": 0.0,
+                },
             },
-            "images": []
+            "images": [],
         }
-        
+
         # 4. Populate episodeFile if applicable
         if has_file:
             episode["episodeFile"] = {
-                "id": ep_id, 
-                "seriesId": series_id, 
+                "id": ep_id,
+                "seriesId": series_id,
                 "seasonNumber": int(medusa_ep.get("season", 0)),
                 "relativePath": str(location or "/unknown/path"),
                 "path": str(location or "/unknown/path"),
@@ -223,13 +239,9 @@ class MedusaTranslator:
                         "id": 1,
                         "name": str(medusa_ep.get("quality", "128")),
                         "source": "unknown",
-                        "resolution": 1080
+                        "resolution": 1080,
                     },
-                    "revision": {
-                        "version": 1,
-                        "real": 0,
-                        "isRepack": False
-                    }
+                    "revision": {"version": 1, "real": 0, "isRepack": False},
                 },
                 "customFormats": [],
                 "customFormatScore": 0,
@@ -249,11 +261,11 @@ class MedusaTranslator:
                     "resolution": None,
                     "runTime": None,
                     "scanType": None,
-                    "subtitles": None
+                    "subtitles": None,
                 },
-                "qualityCutoffNotMet": True
+                "qualityCutoffNotMet": True,
             }
-        
+
         # Forensic logging
-        logger.error(f"DEBUG: FINAL EPISODE DICT: {episode}")
-        return episode # Note: SonarrEpisode might need updating to reflect this dict structure if using pydantic validation
+
+        return episode  # Note: SonarrEpisode might need updating to reflect this dict structure if using pydantic validation

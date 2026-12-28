@@ -1,0 +1,488 @@
+"""Offline contract checks against representative Medusa v2 responses."""
+
+import asyncio
+import json
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from gorgontarget import backend
+from gorgontarget.routes import episodes, queue
+from gorgontarget.settings import settings
+
+
+@pytest.fixture
+async def proxy(async_app_client, monkeypatch):
+    cfg = {
+        "main": {"rootDirs": ["0", "/tv"], "showDefaults": {"quality": 4}},
+        "consts": {"qualities": {"values": [{"value": 4, "name": "HD"}]}},
+        "system": {"diskSpace": {"rootDir": [{"location": "/tv", "freeSpace": "2 GB"}]}},
+    }
+    show = {
+        "id": {"tvdb": 42, "slug": "tvdb42"},
+        "title": "Test",
+        "config": {
+            "rootDir": "/tv",
+            "location": "/tv/Test",
+            "paused": False,
+            "qualities": {"allowed": [4], "preferred": []},
+        },
+    }
+    eps = {
+        f"s01e0{i}": {
+            "season": 1,
+            "episode": i,
+            "status": "Wanted" if i < 3 else "Downloaded",
+            "title": str(i),
+            "file": {} if i < 3 else {"location": "/tv/Test/shared.mkv", "size": 100},
+        }
+        for i in range(1, 5)
+    }
+    log = []
+
+    def handler(r):
+        path = r.url.path.removeprefix("/api/v2/")
+        body = json.loads(r.content) if r.content else None
+        log.append((r.method, path, body, dict(r.url.params)))
+        if r.headers.get("x-api-key") == "rejected":
+            return httpx.Response(401)
+        if path == "config":
+            return httpx.Response(200, json=cfg)
+        if path == "config/main":
+            cfg["main"].update(body)
+            return httpx.Response(200, json=body)
+        if path == "internal/searchIndexersForShowName":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        ["TheTVDB", 1, "url", 42, "Test", "2022-01-01", "network", "Test", True]
+                    ]
+                },
+            )
+        if path == "series":
+            if r.method == "POST":
+                return httpx.Response(201, json={"task": 123})
+            return httpx.Response(
+                200,
+                json=[show] if r.url.params["page"] == "1" else [],
+                headers={"X-Pagination-Total": "2"},
+            )
+        if path == "series/tvdb42":
+            if r.method == "DELETE":
+                return httpx.Response(204)
+            if r.method == "PATCH":
+                show["config"].update(body["config"])
+            return httpx.Response(200, json=show)
+        if path == "series/tvdb42/episodes":
+            if r.method == "PATCH":
+                for slug, data in body.items():
+                    if slug != "s01e02":
+                        eps[slug]["status"] = "Wanted" if data["status"] == 3 else "Skipped"
+                return httpx.Response(
+                    207, json={s: {"status": 404 if s == "s01e02" else 200} for s in body}
+                )
+            return httpx.Response(200, json=list(eps.values()))
+        if path.startswith("series/tvdb42/episodes/"):
+            return httpx.Response(200, json=eps[path.split("/")[-1]])
+        if path == "massupdate":
+            return httpx.Response(201, json={"shows": {}, "totals": {"update": 1}})
+        if path.startswith("search/"):
+            return httpx.Response(202, json="started")
+        if path == "providers":
+            return httpx.Response(200, json=[{"id": "a", "name": "A"}])
+        if path == "providers/a/results":
+            return httpx.Response(
+                200,
+                json=[
+                    dict(showSlug="tvdb42", season=1, episodes=[1], identifier="12", release="Test")
+                ],
+            )
+        if path == "/home/pickManualSearch":
+            return httpx.Response(200, json={"result": "success"})
+        if path.startswith("history"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "showSlug": "tvdb42",
+                        "rows": [dict(id=8, season=1, episode=1, actionDate=20250101000000)],
+                    }
+                ],
+            )
+        if path == "series/tvdb42/asset/poster":
+            return httpx.Response(200, content=b"image")
+        raise AssertionError(path)
+
+    async with httpx.AsyncClient(
+        base_url="http://medusa", transport=httpx.MockTransport(handler)
+    ) as mock:
+        monkeypatch.setattr(backend, "async_client", mock)
+        from gorgontarget.routes import history, system
+
+        monkeypatch.setattr(history, "async_client", mock)
+        monkeypatch.setattr(system, "async_client", mock)
+        c = async_app_client
+        c.base_url = "http://proxy/api/v3/"
+        c.headers["X-Api-Key"] = "fixture-secret"
+        yield c, log
+
+
+async def test_series_and_artwork(proxy, caplog):
+    c, log = proxy
+    first = await c.get("series")
+    assert first.json()[0]["qualityProfileId"] == 1
+    assert len(log) == 3
+    c.base_url = "http://second/api/v3/"
+    second = await c.get("series")
+    assert "http://second/" in second.text and "http://proxy/" not in second.text
+    assert "fixture-secret" not in first.text + second.text + caplog.text
+    assert (await c.get("series", headers={"X-Api-Key": "rejected"})).status_code == 401
+    assert (await c.get("mediacover/42/poster-500.jpg")).content == b"image"
+    assert not log[-1][3]
+    assert (await c.get("series/lookup?term=Test")).json()[0]["tvdbId"] == 42
+    assert log[-1][3]["query"] == "Test"
+    assert (await c.get("series/42/folder")).json() == "/tv/Test"
+
+
+async def test_create_and_import(proxy):
+    c, log = proxy
+    data = dict(tvdbId=42, title="Test", qualityProfileId=1, rootFolderPath="/tv")
+    res = await c.post("series", json=data)
+    assert res.status_code == 201 and res.json()["id"] == 42
+    sent = log[1][2]
+    assert sent["id"] == {"tvdb": 42} and sent["options"]["quality"]["allowed"] == [4]
+    assert sent["options"]["rootDir"] == "/tv"
+    r = await c.post("series/import", json=[dict(data, path="/tv/Test")])
+    assert r.json()[0]["id"] == 42
+    assert (await c.post("series", json=dict(data, rootFolderPath="/bad"))).status_code == 422
+    with (
+        patch(
+            "gorgontarget.routes.series.MedusaClient.get_series_by_id",
+            side_effect=backend.HTTPException(404, "Waiting"),
+        ),
+        patch("asyncio.sleep"),
+    ):
+        assert (await c.post("series", json=data)).status_code == 202
+
+
+async def test_edit_remove(proxy):
+    c, log = proxy
+    r = await c.put("series/editor", json={"seriesIds": [42], "monitored": False})
+    assert r.json()[0]["monitored"] is False
+    assert (await c.put("series/42", json={"monitored": True})).json()["monitored"]
+    assert (await c.delete("series/42")).status_code == 204
+    assert log[-1][3]["remove-files"] == "false"
+    r = await c.request("DELETE", "series/editor", json={"seriesIds": [42]})
+    assert r.status_code == 200 and log[-1][3]["remove-files"] == "false"
+
+
+async def test_roots_and_profiles(proxy):
+    c, log = proxy
+    assert (await c.get("diskspace")).json()[0]["freeSpace"] == 2 * 1024**3
+    assert (await c.get("rootfolder")).json()[0]["freeSpace"] == 2 * 1024**3
+    root = (await c.post("rootfolder", json={"path": "/more"})).json()
+    path = f"rootfolder/{root['id']}"
+    assert (await c.get(path)).json()["path"] == "/more"
+    assert (await c.delete(path)).status_code == 204
+    assert (await c.get(path)).status_code == 404
+    schema = (await c.get("qualityprofile/schema")).json()
+    schema["items"][0]["allowed"] = True
+    schema["name"] = "Custom"
+    profile = (await c.post("qualityprofile", json=schema)).json()
+    path = f"qualityprofile/{profile['id']}"
+    assert (await c.get(path)).json()["name"] == "Custom"
+    assert (await c.get(path, headers={"X-Api-Key": "other"})).status_code == 404
+    assert (await c.put(path, json=dict(schema, name="Changed"))).json()["name"] == "Changed"
+    assert (await c.delete(path)).status_code == 204
+    assert len((await c.get("qualityprofile")).json()) == 1
+
+
+async def test_episodes(proxy):
+    c, log = proxy
+    rows = (await c.get("episode?seriesId=42")).json()
+    ids = [e["id"] for e in rows]
+    assert len(set(ids)) == 4
+    before = len(log)
+    assert (await c.get(f"episode/{ids[0]}")).json()["title"] == "1"
+    assert len(log) == before + 1
+    r = await c.put("episode/monitor", json={"episodeIds": ids[:2], "monitored": False})
+    assert (
+        r.status_code == 207 and not r.json()[0]["monitored"] and r.json()[1]["statusCode"] == 404
+    )
+    assert (await c.put(f"episode/{ids[0]}", json={"monitored": True})).json()["monitored"]
+    assert (await c.put(f"episode/{ids[2]}", json={"monitored": False})).status_code == 409
+    files = (await c.get("episodefile?seriesId=42")).json()
+    assert len(files) == 1 and rows[2]["episodeFileId"] == rows[3]["episodeFileId"]
+    assert (await c.get("episodefile/" + str(files[0]["id"]))).json()["size"] == 100
+
+
+async def test_commands(proxy):
+    c, log = proxy
+    rows = (await c.get("episode?seriesId=42")).json()
+    cmd = dict(name="EpisodeSearch", episodeIds=[rows[0]["id"]])
+    r = await c.post("command", json=cmd)
+    assert log[-1][2] == dict(showSlug="tvdb42", episodes=["s01e01"])
+    assert r.json()["status"] == "started" and r.json()["responses"] == [202]
+    result = await asyncio.gather(
+        *(
+            c.post("command", json=dict(name=name, seriesId=42))
+            for name in ["RefreshSeries", "RescanSeries", "SeriesSearch"]
+        )
+    )
+    assert len({r.json()["id"] for r in result}) == 3
+    assert [l[2] for l in log if l[1] == "massupdate"] == [
+        {"update": ["tvdb42"]},
+        {"rescan": ["tvdb42"]},
+    ]
+    assert (await c.get("command/1")).json()["body"]["episodeIds"] == cmd["episodeIds"]
+    assert (await c.get("command/999")).status_code == 404
+    assert (await c.get("command/1", headers={"X-Api-Key": "other"})).status_code == 404
+    assert (await c.delete("command/1")).status_code == 409
+    assert len((await c.get("command")).json()) == 4
+
+
+async def test_history_release(proxy):
+    c, log = proxy
+    assert (await c.get("history/series?seriesId=42")).json()[0]["seriesId"] == 42
+    sid = episodes.episode_id(42, 1, 1)
+    rows = (await c.get(f"release?episodeId={sid}")).json()
+    assert (await c.post("release", json=rows[0])).status_code == 200
+    assert log[-1][3] == {"provider": "a", "identifier": "12"}
+
+
+@pytest.mark.parametrize(
+    "verb,path",
+    [
+        ("delete", "episodefile/1"),
+        ("delete", "episodefile/bulk"),
+        ("post", "history/failed/1"),
+        ("get", "queue"),
+        ("get", "queue/status"),
+        ("delete", "queue/1"),
+    ],
+)
+async def test_unsupported_is_explicit(proxy, verb, path):
+    c, log = proxy
+    assert (await c.request(verb, path)).status_code == 501
+    assert not log
+
+
+async def test_downloads(proxy, monkeypatch):
+    c, _ = proxy
+    monkeypatch.setattr(settings, "qbit_url", "http://downloads")
+    monkeypatch.setattr(settings, "qbit_category", "tv")
+    torrents = [
+        dict(
+            category="tv",
+            hash=str(i) * 40,
+            state="downloading",
+            name=str(i),
+            size=10,
+            amount_left=5,
+        )
+        for i in range(1, 4)
+    ]
+
+    def handler(r):
+        if r.method == "POST":
+            assert b"deleteFiles=false" in r.content and b"2" * 40 in r.content
+            torrents.pop(1)
+            return httpx.Response(200)
+        return httpx.Response(200, json=torrents)
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(
+        queue.httpx,
+        "AsyncClient",
+        lambda **kw: factory(**kw, transport=httpx.MockTransport(handler)),
+    )
+    q = (await c.get("queue?page=2&pageSize=1")).json()
+    assert q["totalRecords"] == 3 and [i["title"] for i in q["records"]] == ["2"]
+    assert (await c.get("queue/status")).json()["totalCount"] == 3
+    assert (await c.delete("queue/" + str(q["records"][0]["id"]))).status_code == 204
+    assert (await c.get("queue/status")).json()["totalCount"] == 2
+
+
+async def test_contract_errors(proxy):
+    c, log = proxy
+    rejected = {"X-Api-Key": "rejected"}
+    assert (await c.get("system/status", headers=rejected)).status_code == 401
+    assert (await c.get("health", headers=rejected)).json()[0]["type"] == "error"
+    assert (await c.get("history/series?seriesId=42", headers=rejected)).status_code == 401
+    assert (await c.get("calendar?start=nonsense")).status_code == 422
+    assert (await c.post("command", json={"name": "RefreshMonitoredDownloads"})).status_code == 501
+    assert (await c.post("command", json={"name": "EpisodeSearch"})).status_code == 422
+    assert (await c.post("release", json={"guid": "unseen"})).status_code == 404
+
+
+async def test_multi_episode_file_and_season(proxy):
+    c, log = proxy
+    f = (await c.get("episodefile?seriesId=42")).json()[0]
+    rows = (
+        await c.get(
+            "episode",
+            params={"episodeFileId": f["id"], "includeSeries": True, "includeEpisodeFile": True},
+        )
+    ).json()
+    assert [r["episodeNumber"] for r in rows] == [3, 4]
+    assert all(r["series"]["id"] == 42 and r["episodeFile"]["path"] == f["path"] for r in rows)
+    assert (await c.get("release?seriesId=42&seasonNumber=1")).status_code == 200
+    assert any(body == {"showSlug": "tvdb42", "season": ["s01"]} for _, _, body, _ in log)
+    r = await c.post(
+        "command", json={"body": {"name": "SeasonSearch", "seriesId": 42, "seasonNumber": 1}}
+    )
+    assert r.json()["status"] == "started" and log[-1][2]["season"] == ["s01"]
+
+
+async def test_command_error_and_restart(proxy):
+    import os
+    import subprocess
+    import sys
+
+    c, log = proxy
+    with patch(
+        "gorgontarget.routes.command.request", side_effect=backend.HTTPException(503, "Unavailable")
+    ):
+        result = await c.post("command", json={"name": "SeriesSearch", "seriesId": 42})
+    assert result.json()["status"] == "failed"
+    env = dict(os.environ, STATE_DB=settings.state_db, MEDUSA_URL=settings.medusa_url)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from gorgontarget.backend import records; assert records('fixture-secret','command',1)[0]['status']=='failed'; assert records('other','command',1)==[]",
+        ],
+        check=True,
+        env=env,
+    )
+    assert b"fixture-secret" not in __import__("pathlib").Path(settings.state_db).read_bytes()
+
+
+async def test_deferred_search(proxy):
+    c, log = proxy
+    missing = backend.HTTPException(404, "Queued")
+    show = {"id": {"tvdb": 42, "slug": "tvdb42"}}
+    body = dict(
+        tvdbId=42,
+        qualityProfileId=1,
+        rootFolderPath="/tv",
+        addOptions={"searchForMissingEpisodes": True},
+    )
+    with (
+        patch(
+            "gorgontarget.routes.series.MedusaClient.get_series_by_id",
+            side_effect=[missing] * 4 + [show],
+        ),
+        patch("asyncio.sleep"),
+    ):
+        response = await c.post("series", json=body)
+    assert response.status_code == 202
+    command = (await c.get("command/" + str(response.json()["commandId"]))).json()
+    assert command["status"] == "started" and command["responses"] == [202]
+    assert [b for _, p, b, _ in log if p == "search/backlog"] == [{"showSlug": "tvdb42"}]
+
+
+async def test_cancellation_race(proxy):
+    from gorgontarget.routes.series import follow_up_search
+
+    c, log = proxy
+    key = c.headers["X-Api-Key"]
+    row = backend.save(key, "command", {"status": "queued"}, create=True)
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lookup(ident):
+        reached.set()
+        await release.wait()
+        return {"id": {"tvdb": 42}}
+
+    with (
+        patch("asyncio.sleep"),
+        patch("gorgontarget.routes.series.MedusaClient.get_series_by_id", side_effect=lookup),
+    ):
+        work = asyncio.create_task(follow_up_search(key, 42, row))
+        await asyncio.wait_for(reached.wait(), timeout=2)
+        result = await c.delete("command/1")
+        release.set()
+        await work
+    assert result.json()["status"] == "cancelled"
+    assert (await c.get("command/1")).json()["status"] == "cancelled"
+    assert not any(path == "search/backlog" for _, path, _, _ in log)
+
+
+async def test_cancel_between_lookup_and_claim(proxy):
+    from gorgontarget.routes import command, series
+
+    c, log = proxy
+    key = c.headers["X-Api-Key"]
+    row = backend.save(key, "command", {"status": "queued"}, create=True)
+    transition = backend.transition
+
+    def cancel_before_claim(key, ident, expected, **changes):
+        assert changes["status"] == "started"
+        # Another process wins after the worker read the series and before its transaction.
+        assert transition(key, ident, "queued", status="cancelled", ended=command.now())
+        return transition(key, ident, expected, **changes)
+
+    with (
+        patch("asyncio.sleep"),
+        patch("gorgontarget.backend.transition", side_effect=cancel_before_claim),
+    ):
+        await series.follow_up_search(key, 42, row)
+    assert log[-1][1] == "series/tvdb42"
+    assert not any(path == "search/backlog" for _, path, _, _ in log)
+    first = await c.delete("command/1")
+    second = await c.delete("command/1")
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json() and first.json()["status"] == "cancelled"
+
+
+async def test_dispatch_wins_race(proxy):
+    from gorgontarget.routes import series
+
+    c, log = proxy
+    key = c.headers["X-Api-Key"]
+    row = backend.save(key, "command", {"status": "queued"}, create=True)
+
+    async def put(*args, **kwargs):
+        assert (await c.delete("command/1")).status_code == 409
+        return await backend.request(*args, **kwargs)
+
+    with patch("asyncio.sleep"), patch("gorgontarget.routes.series.request", side_effect=put):
+        await series.follow_up_search(key, 42, row)
+    assert sum(path == "search/backlog" for _, path, _, _ in log) == 1
+    assert (await c.get("command/1")).json()["status"] == "started"
+
+
+async def test_denied_credential_cannot_reuse_local_data(proxy):
+    c, _ = proxy
+    await c.post("command", json={"name": "RefreshSeries", "seriesId": 42})
+    for path in [
+        "command",
+        "command/1",
+        "qualityprofile",
+        "rootfolder",
+        "series/42",
+        "episode?seriesId=42",
+    ]:
+        assert (await c.get(path, headers={"X-Api-Key": "rejected"})).status_code == 401
+
+
+async def test_expired_deferred_search_is_not_a_success(proxy):
+    from gorgontarget.routes import series
+
+    c, log = proxy
+    row = backend.save(c.headers["X-Api-Key"], "command", {"status": "queued"}, create=True)
+    with (
+        patch("asyncio.sleep"),
+        patch.object(
+            series.MedusaClient,
+            "get_series_by_id",
+            side_effect=backend.HTTPException(404, "Pending"),
+        ),
+    ):
+        await series.follow_up_search(c.headers["X-Api-Key"], 42, row)
+    assert (await c.get("command/1")).json()["status"] == "failed"
+    assert not any(path == "search/backlog" for _, path, _, _ in log)

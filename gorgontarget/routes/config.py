@@ -1,11 +1,14 @@
 from fastapi import APIRouter, Depends, Query
-from ..utils import get_medusa_key, logger
+
 from ..client import MedusaClient
+from ..utils import get_medusa_key
 
 router = APIRouter()
 
+
 async def get_medusa_client(api_key: str = Depends(get_medusa_key)):
     return MedusaClient(api_key)
+
 
 @router.get("/api/v3/config/ui")
 async def get_config_ui():
@@ -19,8 +22,9 @@ async def get_config_ui():
         "showRelativeDates": True,
         "enableColorImpairedMode": True,
         "theme": None,
-        "uiLanguage": 1
+        "uiLanguage": 1,
     }
+
 
 @router.get("/api/v3/config/host")
 async def get_config_host(client: MedusaClient = Depends(get_medusa_client)):
@@ -42,15 +46,15 @@ async def get_config_host(client: MedusaClient = Depends(get_medusa_client)):
         "authenticationRequired": "enabled" if web_interface.get("username") else "disabled",
         "analyticsEnabled": True,
         "username": web_interface.get("username"),
-        "password": web_interface.get("password"),
-        "passwordConfirmation": web_interface.get("password"),
+        "password": None,
+        "passwordConfirmation": None,
         "logLevel": "info",
         "logSizeLimit": logs.get("size", 20),
         "consoleLogLevel": "info",
         "branch": git.get("branch") or "master",
-        "apiKey": web_interface.get("apiKey"),
+        "apiKey": None,
         "sslCertPath": web_interface.get("httpsCert"),
-        "sslCertPassword": web_interface.get("httpsKey"),
+        "sslCertPassword": None,
         "urlBase": main.get("webRoot"),
         "instanceName": "GorgonTarget",
         "applicationUrl": None,
@@ -69,7 +73,7 @@ async def get_config_host(client: MedusaClient = Depends(get_medusa_client)):
         "backupFolder": None,
         "backupInterval": 0,
         "backupRetention": 0,
-        "trustCgnatIpAddresses": True
+        "trustCgnatIpAddresses": True,
     }
 
 
@@ -82,19 +86,32 @@ async def get_config_indexer(client: MedusaClient = Depends(get_medusa_client)):
         for name, data in indexers.items()
     ]
 
+
 @router.get("/api/v3/config/downloadclient")
 async def get_config_downloadclient(client: MedusaClient = Depends(get_medusa_client)):
     config = await client.get_system_config()
     clients = config.get("clients", {})
     # This might need refinement based on actual expected return structure
-    return clients
+    return {
+        protocol: {
+            field: value
+            for field, value in section.items()
+            if field in ("enabled", "method", "port", "host")
+        }
+        for protocol, section in clients.items()
+        if isinstance(section, dict)
+    }
+
 
 @router.get("/api/v3/config/importlist")
 async def get_config_importlist(client: MedusaClient = Depends(get_medusa_client)):
     # Map to Medusa list sync automation (often part of general/config)
-    config = await client.get_system_config()
+    await client.get_system_config()
     # Map from Medusa's automated search or Trakt settings if available
-    return [{"id": 1, "name": "Medusa-Automated-List", "enableRss": True, "enableAutomaticAdd": True}]
+    return [
+        {"id": 1, "name": "Medusa-Automated-List", "enableRss": True, "enableAutomaticAdd": True}
+    ]
+
 
 @router.get("/api/v3/importlistexclusion/paged")
 async def get_import_list_exclusions(page: int = Query(1), pageSize: int = Query(50)):
@@ -104,25 +121,19 @@ async def get_import_list_exclusions(page: int = Query(1), pageSize: int = Query
         "sortKey": None,
         "sortDirection": "default",
         "totalRecords": 1,
-        "records": [
-            {"id": 1, "tvdbId": 1, "title": None}
-        ]
+        "records": [{"id": 1, "tvdbId": 1, "title": None}],
     }
+
 
 @router.get("/api/v3/customfilter")
 async def get_custom_filters():
-    return [
-        {
-            "id": 1,
-            "type": None,
-            "label": None,
-            "filters": [{}]
-        }
-    ]
+    return [{"id": 1, "type": None, "label": None, "filters": [{}]}]
+
 
 @router.get("/api/v3/customformat")
 async def get_custom_formats():
     return []
+
 
 @router.get("/api/v3/remotepathmapping")
 async def get_remote_path_mappings(client: MedusaClient = Depends(get_medusa_client)):
@@ -134,9 +145,10 @@ async def get_remote_path_mappings(client: MedusaClient = Depends(get_medusa_cli
             "id": 1,
             "host": "localhost",
             "remotePath": postproc.get("showDownloadDir", "/downloads"),
-            "localPath": postproc.get("showDownloadDir", "/downloads")
+            "localPath": postproc.get("showDownloadDir", "/downloads"),
         }
     ]
+
 
 @router.get("/api/v3/metadata")
 async def get_metadata():
@@ -156,15 +168,13 @@ async def get_metadata():
                     "value": None,
                     "type": None,
                     "advanced": True,
-                    "selectOptions": [
-                        {"value": 1, "name": None, "order": 1, "hint": None}
-                    ],
+                    "selectOptions": [{"value": 1, "name": None, "order": 1, "hint": None}],
                     "selectOptionsProviderAction": None,
                     "section": None,
                     "hidden": None,
                     "privacy": "normal",
                     "placeholder": None,
-                    "isFloat": True
+                    "isFloat": True,
                 }
             ],
             "implementationName": None,
@@ -174,9 +184,10 @@ async def get_metadata():
             "message": {"message": None, "type": "info"},
             "tags": [1],
             "presets": [],
-            "enable": True
+            "enable": True,
         }
     ]
+
 
 @router.get("/api/v3/autotagging")
 async def get_autotagging():
@@ -206,26 +217,25 @@ async def get_autotagging():
                             "value": None,
                             "type": None,
                             "advanced": True,
-                            "selectOptions": [
-                                {"value": 1, "name": None, "order": 1, "hint": None}
-                            ],
+                            "selectOptions": [{"value": 1, "name": None, "order": 1, "hint": None}],
                             "selectOptionsProviderAction": None,
                             "section": None,
                             "hidden": None,
                             "privacy": "normal",
                             "placeholder": None,
-                            "isFloat": True
+                            "isFloat": True,
                         }
-                    ]
+                    ],
                 }
-            ]
+            ],
         }
     ]
+
 
 @router.get("/api/v3/notification")
 async def get_notifications(client: MedusaClient = Depends(get_medusa_client)):
     # Map to Medusa's notification settings
-    config = await client.get_system_config()
+    await client.get_system_config()
     # Medusa notifications are usually structured within the config
     return [
         {
@@ -233,27 +243,10 @@ async def get_notifications(client: MedusaClient = Depends(get_medusa_client)):
             "name": "Medusa-Global-Notifications",
             "enable": True,
             "implementation": "Default",
-            "fields": [{"name": "enabled", "value": True}]
+            "fields": [{"name": "enabled", "value": True}],
         }
     ]
 
-@router.get("/api/v3/qualityprofile")
-async def get_quality_profiles(client: MedusaClient = Depends(get_medusa_client)):
-    config = await client.get_system_config()
-    search = config.get("search", {})
-    # Map Medusa's search ignored/preferred words to a default quality profile
-    return [
-        {
-            "id": 1,
-            "name": "Medusa-Mapped Profile",
-            "upgradeAllowed": False,
-            "cutoff": 1,
-            "items": [
-                {"quality": {"id": 1, "name": "HDTV-720p", "source": "hdtv", "resolution": 720}, "allowed": True},
-                {"quality": {"id": 2, "name": "HDTV-1080p", "source": "hdtv", "resolution": 1080}, "allowed": True}
-            ]
-        }
-    ]
 
 @router.get("/api/v3/naming")
 async def get_naming(client: MedusaClient = Depends(get_medusa_client)):
@@ -263,13 +256,20 @@ async def get_naming(client: MedusaClient = Depends(get_medusa_client)):
         "renameEpisodes": True,
         "replaceIllegalCharacters": True,
         "multiEpisodeStyle": 0,
-        "standardEpisodeFormat": naming.get("pattern", "{Series Title} - S{season:02}E{episode:02} - {Episode Title}"),
-        "dailyEpisodeFormat": naming.get("patternAirByDate", "{Series Title} - {Air-Date} - {Episode Title}"),
-        "animeEpisodeFormat": naming.get("patternAnime", "{Series Title} - S{season:02}E{episode:02} - {Episode Title}"),
+        "standardEpisodeFormat": naming.get(
+            "pattern", "{Series Title} - S{season:02}E{episode:02} - {Episode Title}"
+        ),
+        "dailyEpisodeFormat": naming.get(
+            "patternAirByDate", "{Series Title} - {Air-Date} - {Episode Title}"
+        ),
+        "animeEpisodeFormat": naming.get(
+            "patternAnime", "{Series Title} - S{season:02}E{episode:02} - {Episode Title}"
+        ),
         "seriesFolderFormat": "{Series Title}",
         "seasonFolderFormat": "Season {season:02}",
-        "specialsFolderFormat": "Specials"
+        "specialsFolderFormat": "Specials",
     }
+
 
 @router.get("/api/v3/delayprofile")
 async def get_delay_profiles(client: MedusaClient = Depends(get_medusa_client)):
@@ -282,61 +282,36 @@ async def get_delay_profiles(client: MedusaClient = Depends(get_medusa_client)):
             "enableTorrent": True,
             "usenetDelay": 0,
             "torrentDelay": search.get("backlogDays", 0),
-            "order": 1
+            "order": 1,
         }
     ]
 
-@router.get("/api/v3/qualityprofile")
-async def get_quality_profiles(client: MedusaClient = Depends(get_medusa_client)):
-    config = await client.get_system_config()
-    search = config.get("search", {})
-    # Map Medusa's search ignored/preferred words to a default quality profile
-    return [
-        {
-            "id": 1,
-            "name": "Medusa-Mapped Profile",
-            "upgradeAllowed": False,
-            "cutoff": 1,
-            "items": [
-                {"quality": {"id": 1, "name": "HDTV-720p", "source": "hdtv", "resolution": 720}, "allowed": True},
-                {"quality": {"id": 2, "name": "HDTV-1080p", "source": "hdtv", "resolution": 1080}, "allowed": True}
-            ]
-        }
-    ]
 
 @router.get("/api/v3/tag")
 async def get_tags():
     # Return default system tags
-    return [
-        {"id": 1, "label": "medusa-managed"},
-        {"id": 2, "label": "auto-imported"}
-    ]
+    return [{"id": 1, "label": "medusa-managed"}, {"id": 2, "label": "auto-imported"}]
+
 
 @router.get("/api/v3/languageprofile")
 async def get_language_profiles(client: MedusaClient = Depends(get_medusa_client)):
     config = await client.get_system_config()
     subtitles = config.get("subtitles", {})
     wanted_langs = subtitles.get("wantedLanguages", [])
-    
+
     # Map Medusa's wantedLanguages to the requested schema
     languages = []
     for i, lang in enumerate(wanted_langs):
-        languages.append({
-            "id": i + 1,
-            "language": {
-                "id": i + 1,
-                "name": lang.get("name")
-            },
-            "allowed": True
-        })
-        
-    return [{
-        "id": 1,
-        "name": "Default Language Profile",
-        "upgradeAllowed": True,
-        "cutoff": {
+        languages.append(
+            {"id": i + 1, "language": {"id": i + 1, "name": lang.get("name")}, "allowed": True}
+        )
+
+    return [
+        {
             "id": 1,
-            "name": "English"
-        },
-        "languages": languages
-    }]
+            "name": "Default Language Profile",
+            "upgradeAllowed": True,
+            "cutoff": {"id": 1, "name": "English"},
+            "languages": languages,
+        }
+    ]

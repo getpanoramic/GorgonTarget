@@ -1,19 +1,27 @@
-from fastapi import APIRouter, Depends, Query, Request, HTTPException, status, Response
-from fastapi.responses import StreamingResponse
-from typing import Optional
-from ..utils import async_client, get_medusa_key, medusa_headers, logger, parse_medusa_size
-from ..client import MedusaClient
-import re
+import glob
 import json
 import os
-import logging
-import glob
+import re
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
+
+from ..client import MedusaClient
+from ..utils import (
+    async_client,
+    get_medusa_key,
+    logger,
+    medusa_headers,
+    parse_medusa_size,
+)
 
 router = APIRouter()
+
 
 # Dependency helper
 async def get_medusa_client(api_key: str = Depends(get_medusa_key)):
     return MedusaClient(api_key)
+
 
 @router.get("/api/v3/language")
 async def get_languages():
@@ -21,8 +29,9 @@ async def get_languages():
         {"id": 1, "name": "English", "nameLower": "english"},
         {"id": 2, "name": "French", "nameLower": "french"},
         {"id": 3, "name": "German", "nameLower": "german"},
-        {"id": 4, "name": "Spanish", "nameLower": "spanish"}
+        {"id": 4, "name": "Spanish", "nameLower": "spanish"},
     ]
+
 
 @router.get("/api/v3/wanted/cutoff")
 async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
@@ -60,7 +69,7 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                     "languages": [{"id": 1, "name": None}],
                     "quality": {
                         "quality": {"id": 1, "name": None, "source": "unknown", "resolution": 1},
-                        "revision": {"version": 1, "real": 1, "isRepack": True}
+                        "revision": {"version": 1, "real": 1, "isRepack": True},
                     },
                     "customFormats": [
                         {
@@ -94,12 +103,12 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                                             "hidden": None,
                                             "privacy": "normal",
                                             "placeholder": None,
-                                            "isFloat": False
+                                            "isFloat": False,
                                         }
                                     ],
-                                    "presets": []
+                                    "presets": [],
                                 }
-                            ]
+                            ],
                         }
                     ],
                     "customFormatScore": 1,
@@ -121,9 +130,9 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                         "resolution": None,
                         "runTime": None,
                         "scanType": None,
-                        "subtitles": None
+                        "subtitles": None,
                     },
-                    "qualityCutoffNotMet": True
+                    "qualityCutoffNotMet": True,
                 },
                 "hasFile": True,
                 "monitored": True,
@@ -143,7 +152,7 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                             "seasonNumber": None,
                             "sceneSeasonNumber": None,
                             "sceneOrigin": None,
-                            "comment": None
+                            "comment": None,
                         }
                     ],
                     "sortTitle": None,
@@ -155,9 +164,7 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                     "previousAiring": None,
                     "network": None,
                     "airTime": None,
-                    "images": [
-                        {"coverType": "unknown", "url": None, "remoteUrl": None}
-                    ],
+                    "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
                     "originalLanguage": {"id": 1, "name": None},
                     "remotePoster": None,
                     "seasons": [
@@ -172,11 +179,9 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                                 "totalEpisodeCount": 1,
                                 "sizeOnDisk": 1,
                                 "releaseGroups": ["string"],
-                                "percentOfEpisodes": 1
+                                "percentOfEpisodes": 1,
                             },
-                            "images": [
-                                {"coverType": "unknown", "url": None, "remoteUrl": None}
-                            ]
+                            "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
                         }
                     ],
                     "year": 1,
@@ -208,7 +213,7 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                         "ignoreEpisodesWithoutFiles": True,
                         "monitor": "unknown",
                         "searchForMissingEpisodes": True,
-                        "searchForCutoffUnmetEpisodes": True
+                        "searchForCutoffUnmetEpisodes": True,
                     },
                     "ratings": {"votes": 1, "value": 1},
                     "statistics": {
@@ -218,23 +223,22 @@ async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
                         "totalEpisodeCount": 1,
                         "sizeOnDisk": 1,
                         "releaseGroups": ["string"],
-                        "percentOfEpisodes": 1
+                        "percentOfEpisodes": 1,
                     },
-                    "episodesChanged": None
+                    "episodesChanged": None,
                 },
-                "images": [
-                    {"coverType": "unknown", "url": None, "remoteUrl": None}
-                ]
+                "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
             }
-        ]
+        ],
     }
+
 
 @router.get("/api/v3/system/task")
 async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
     client = MedusaClient(api_key)
     config = await client.get_system_config()
     schedulers = config.get("system", {}).get("schedulers", [])
-    
+
     return [
         {
             "id": i + 1,
@@ -244,15 +248,16 @@ async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
             "lastExecution": s.get("lastRun"),
             "lastStartTime": s.get("lastRun"),
             "nextExecution": s.get("nextRun"),
-            "lastDuration": "N/A"
+            "lastDuration": "N/A",
         }
         for i, s in enumerate(schedulers)
     ]
 
+
 @router.post("/api/v3/system/task/{task_name}")
 async def trigger_task(task_name: str, api_key: str = Depends(get_medusa_key)):
     headers = medusa_headers(api_key)
-    
+
     # Task mapping to Medusa API
     mapping = {
         "dailySearch": ("/api/v2/search/daily", "PUT"),
@@ -260,27 +265,28 @@ async def trigger_task(task_name: str, api_key: str = Depends(get_medusa_key)):
         "properFinder": ("/api/v2/search/proper", "PUT"),
         "subtitlesFinder": ("/api/v2/search/subtitles", "PUT"),
         "downloadHandler": ("/api/v2/system/operation", "POST"),
-        "traktChecker": ("/api/v2/recommended/trakt", "POST")
+        "traktChecker": ("/api/v2/recommended/trakt", "POST"),
     }
-    
+
     if task_name not in mapping:
         raise HTTPException(status_code=404, detail="Task not found")
-        
+
     path, method = mapping[task_name]
-    
+
     payload = {}
     if task_name == "downloadHandler":
         payload = {"type": "FORCEADH"}
-        
+
     if method == "PUT":
         res = await async_client.put(path, headers=headers)
     else:
         res = await async_client.post(path, json=payload, headers=headers)
-        
-    if res.status_code not in [200, 201]:
+
+    if res.status_code not in [200, 201, 202]:
         raise HTTPException(status_code=500, detail="Failed to trigger task")
-        
+
     return {"status": "success"}
+
 
 @router.get("/api/system/status")
 @router.get("/api/v3/system/status")
@@ -288,89 +294,107 @@ async def get_system_status(client: MedusaClient = Depends(get_medusa_client)):
     # Retrieve system configuration from Medusa
     config = await client.get_system_config()
     system_data = config.get("system", {})
-    
+    os_name = system_data.get("os", "").lower()
+
     # Map Medusa status to Sonarr v3 schema
     return {
         "appName": "Sonarr",
         "instanceName": "GorgonTarget",
         "version": system_data.get("release", "4.0.0"),
-        "buildTime": system_data.get("lastUpdate", "2026-07-27T00:00:00Z"),
+        "buildTime": system_data.get("lastUpdate"),
         "isDebug": False,
         "isProduction": True,
-        "isAdmin": True,
+        "isAdmin": False,
         "isUserInteractive": False,
         "startupPath": system_data.get("programDir", "/opt/medusa"),
         "appData": system_data.get("dataDir", "/opt/medusa"),
         "osName": system_data.get("os", "Linux"),
-        "osVersion": "6.1.0",
+        "osVersion": system_data.get("os"),
         "isNetCore": False,
-        "isLinux": True,
-        "isOsx": False,
-        "isWindows": False,
+        "isLinux": "linux" in os_name,
+        "isOsx": "darwin" in os_name or "macos" in os_name,
+        "isWindows": "windows" in os_name,
         "isDocker": system_data.get("runsInDocker", False),
         "mode": "console",
         "branch": system_data.get("branch", "develop"),
         "authentication": "none",
-        "sqliteVersion": "3.37.0",
+        "sqliteVersion": system_data.get("sqliteVersion"),
         "migrationVersion": system_data.get("databaseVersion", {}).get("major", 1),
         "urlBase": system_data.get("webRoot", ""),
         "runtimeVersion": system_data.get("pythonVersion", "3.11"),
         "runtimeName": "python",
-        "startTime": "2026-07-27T00:00:00Z",
+        "startTime": system_data.get("startTime"),
         "packageVersion": system_data.get("release", "4.0.0"),
         "packageAuthor": "GorgonTarget",
         "packageUpdateMechanism": "builtIn",
         "packageUpdateMechanismMessage": None,
         "databaseVersion": str(system_data.get("databaseVersion", {}).get("major", 1)),
-        "databaseType": "sqLite"
+        "databaseType": "sqLite",
     }
+
 
 @router.get("/api/v3/health")
 async def get_health_proxy(api_key: str = Depends(get_medusa_key)):
     """Maps system health status."""
     # Ping the config to check backend responsiveness with a shorter timeout
     try:
-        # Increase timeout for this check to be more resilient
-        res = await async_client.get("/api/v2/config", headers=medusa_headers(api_key), timeout=10.0)
+        # Report upstream failures separately from empty health data.
+        res = await async_client.get(
+            "/api/v2/config", headers=medusa_headers(api_key), timeout=10.0
+        )
         status = "ok" if res.status_code == 200 else "error"
-        return [{"source": "Medusa", "type": status, "message": "Backend operational"}]
+        return [
+            {
+                "source": "Medusa",
+                "type": status,
+                "message": "Backend operational"
+                if status == "ok"
+                else f"Medusa returned {res.status_code}",
+            }
+        ]
     except Exception as e:
         logger.error(f"Health check failed: {e}")
         return [{"source": "Medusa", "type": "error", "message": "Backend unreachable"}]
+
 
 @router.get("/api/v3/diskspace")
 async def get_diskspace(api_key: str = Depends(get_medusa_key)):
     client = MedusaClient(api_key)
     config = await client.get_system_config()
-    disk_space = config.get("diskSpace", {})
-    
+    disk_space = config.get("system", config).get("diskSpace", {})
+
     output = []
-    
+
     # Map TV Download Directory
     tv_download = disk_space.get("tvDownloadDir", {})
     if tv_download:
         free_bytes = parse_medusa_size(tv_download.get("freeSpace", "0 GB"))
-        output.append({
-            "id": 1,
-            "path": tv_download.get("location"),
-            "label": tv_download.get("type"),
-            "freeSpace": free_bytes,
-            "totalSpace": int(free_bytes * 1.5) # Estimate total to prevent UI errors
-        })
-        
+        output.append(
+            {
+                "id": 1,
+                "path": tv_download.get("location"),
+                "label": tv_download.get("type"),
+                "freeSpace": free_bytes,
+                "totalSpace": parse_medusa_size(tv_download.get("totalSpace")),
+            }
+        )
+
     # Map Root Directories
     root_dirs = disk_space.get("rootDir", [])
     for i, d in enumerate(root_dirs):
         free_bytes = parse_medusa_size(d.get("freeSpace", "0 GB"))
-        output.append({
-            "id": i + 2,
-            "path": d.get("location"),
-            "label": d.get("type"),
-            "freeSpace": free_bytes,
-            "totalSpace": int(free_bytes * 1.5) # Estimate total to prevent UI errors
-        })
-            
+        output.append(
+            {
+                "id": i + 2,
+                "path": d.get("location"),
+                "label": d.get("type"),
+                "freeSpace": free_bytes,
+                "totalSpace": parse_medusa_size(d.get("totalSpace")),
+            }
+        )
+
     return output
+
 
 @router.get("/api/v3/downloadclient")
 async def get_download_clients(api_key: str = Depends(get_medusa_key)):
@@ -384,13 +408,15 @@ async def get_download_clients(api_key: str = Depends(get_medusa_key)):
     torrent = clients.get("torrents", {})
     if torrent.get("enabled"):
         method = torrent.get("method")
-        output.append({
-            "id": client_id,
-            "name": f"{method.capitalize() if method else 'Torrent'} ({torrent.get('host', 'unknown')})",
-            "enable": True,
-            "protocol": "torrent",
-            "implementation": method
-        })
+        output.append(
+            {
+                "id": client_id,
+                "name": f"{method.capitalize() if method else 'Torrent'} ({torrent.get('host', 'unknown')})",
+                "enable": True,
+                "protocol": "torrent",
+                "implementation": method,
+            }
+        )
         client_id += 1
 
     # NZB Clients
@@ -399,83 +425,101 @@ async def get_download_clients(api_key: str = Depends(get_medusa_key)):
         method = nzb.get("method")
         if method and method in nzb:
             details = nzb.get(method, {})
-            output.append({
-                "id": client_id,
-                "name": f"{method.capitalize()} ({details.get('host', 'unknown')})",
-                "enable": True,
-                "protocol": "usenet",
-                "implementation": method
-            })
+            output.append(
+                {
+                    "id": client_id,
+                    "name": f"{method.capitalize()} ({details.get('host', 'unknown')})",
+                    "enable": True,
+                    "protocol": "usenet",
+                    "implementation": method,
+                }
+            )
             client_id += 1
-            
+
     return output
+
 
 @router.get("/api/v3/downloadclient/schema")
 async def get_download_client_schema(api_key: str = Depends(get_medusa_key)):
     client = MedusaClient(api_key)
     config = await client.get_system_config()
     clients = config.get("clients", {})
-    
+
     schema = []
-    
+
     # Define field maps for known implementations
     field_maps = {
         "transmission": [
             {"name": "host", "label": "Host", "type": "string"},
             {"name": "username", "label": "Username", "type": "string"},
-            {"name": "password", "label": "Password", "type": "password"}
+            {"name": "password", "label": "Password", "type": "password"},
         ],
         "sabnzbd": [
             {"name": "host", "label": "Host", "type": "string"},
-            {"name": "apiKey", "label": "API Key", "type": "string"}
+            {"name": "apiKey", "label": "API Key", "type": "string"},
         ],
         "nzbget": [
             {"name": "host", "label": "Host", "type": "string"},
             {"name": "username", "label": "Username", "type": "string"},
-            {"name": "password", "label": "Password", "type": "password"}
-        ]
+            {"name": "password", "label": "Password", "type": "password"},
+        ],
     }
-    
+
     # Dynamic schema generation based on configured clients
     torrent = clients.get("torrents", {})
     if torrent.get("enabled"):
         method = torrent.get("method")
-        schema.append({
-            "implementation": method,
-            "name": method.capitalize() if method else "Torrent",
-            "fields": field_maps.get(method, [{"name": "host", "label": "Host", "type": "string"}])
-        })
-        
+        schema.append(
+            {
+                "implementation": method,
+                "name": method.capitalize() if method else "Torrent",
+                "fields": field_maps.get(
+                    method, [{"name": "host", "label": "Host", "type": "string"}]
+                ),
+            }
+        )
+
     nzb = clients.get("nzb", {})
     if nzb.get("enabled"):
         method = nzb.get("method")
         if method:
-            schema.append({
-                "implementation": method,
-                "name": method.capitalize(),
-                "fields": field_maps.get(method, [{"name": "host", "label": "Host", "type": "string"}])
-            })
-            
+            schema.append(
+                {
+                    "implementation": method,
+                    "name": method.capitalize(),
+                    "fields": field_maps.get(
+                        method, [{"name": "host", "label": "Host", "type": "string"}]
+                    ),
+                }
+            )
+
     return schema
+
 
 @router.get("/api/v3/indexer")
 async def get_indexers(api_key: str = Depends(get_medusa_key)):
     # Using your provided providers endpoint
     res = await async_client.get("/api/v2/providers", headers=medusa_headers(api_key))
     data = res.json() if res.status_code == 200 else []
-    
-    return [{"id": i, "name": idx.get("name", "Indexer"), "enableRss": True} for i, idx in enumerate(data)]
+
+    return [
+        {"id": i, "name": idx.get("name", "Indexer"), "enableRss": True}
+        for i, idx in enumerate(data)
+    ]
+
 
 @router.get("/api/v3/log")
 async def get_logs(page: int = 1, pageSize: int = 100, api_key: str = Depends(get_medusa_key)):
-    res = await async_client.get("/api/v2/log", params={"raw": "true", "limit": 1000}, headers=medusa_headers(api_key))
+    res = await async_client.get(
+        "/api/v2/log", params={"raw": "true", "limit": 1000}, headers=medusa_headers(api_key)
+    )
 
     if res.status_code != 200:
         return {"page": page, "pageSize": pageSize, "totalRecords": 0, "records": []}
 
     try:
         # Regex to extract the first valid JSON array or object from the dirty response
-        match = re.search(r'\[.*\]', res.text)
+        match = re.search(r"\[.*\]", res.text)
         if match:
             logs = json.loads(match.group(0))
         else:
@@ -485,11 +529,15 @@ async def get_logs(page: int = 1, pageSize: int = 100, api_key: str = Depends(ge
             "page": page,
             "pageSize": pageSize,
             "totalRecords": len(logs),
-            "records": [{"time": l.get("time"), "level": l.get("level"), "message": l.get("message")} for l in logs]
+            "records": [
+                {"time": l.get("time"), "level": l.get("level"), "message": l.get("message")}
+                for l in logs
+            ],
         }
-    except Exception as e:
+    except Exception:
         # Silently fail for logs to prevent UI crashes
         return {"page": page, "pageSize": pageSize, "totalRecords": 0, "records": []}
+
 
 @router.get("/api/v3/log/file")
 async def get_log_file(api_key: str = Depends(get_medusa_key)):
@@ -497,62 +545,64 @@ async def get_log_file(api_key: str = Depends(get_medusa_key)):
     log_content = await client.get_raw_logs()
     return log_content
 
+
 @router.get("/api/v3/filesystem")
 async def get_filesystem(
-    path: str = Query(""),
-    includeFiles: bool = Query(True),
-    api_key: str = Depends(get_medusa_key)
+    path: str = Query(""), includeFiles: bool = Query(True), api_key: str = Depends(get_medusa_key)
 ):
     client = MedusaClient(api_key)
     # Map the Bazarr request to Medusa's browser API
     # Medusa's browser API uses 'path' and 'includeFiles=0/1'
     params = {"path": path, "includeFiles": "1" if includeFiles else "0"}
-    
+
     data = await client.browser(params)
-    
+
     # Map Medusa response to Sonarr/Bazarr schema
     directories = []
     files = []
-    
+
     for item in data:
         # Skip the current path item if it exists
         if "currentPath" in item:
             continue
-            
+
         is_file = item.get("path", "").endswith((".mkv", ".mp4", ".avi", ".ts"))
         formatted_item = {
             "name": item.get("name"),
             "path": item.get("path"),
-            "type": "file" if is_file else "directory"
+            "type": "file" if is_file else "directory",
         }
-        
+
         if is_file:
             files.append(formatted_item)
         else:
             directories.append(formatted_item)
-        
-    return {
-        "path": path,
-        "directories": directories,
-        "files": files
-    }
+
+    return {"path": path, "directories": directories, "files": files}
+
 
 @router.get("/api/v3/logs/download")
 async def download_logs(api_key: str = Depends(get_medusa_key)):
-    log_base = "/tmp/gorgontarget.log"
+    from ..backend import config
+
+    await config(api_key)
+    from ..utils import log_path
+
+    log_base = log_path
     # Find all rotated log files: gorgontarget.log, gorgontarget.log.1, etc.
     log_files = glob.glob(f"{log_base}*")
-    
+
     # Sort files: current log should be last, rotated logs should be in order
     # The rotating handler keeps .1 as newest, then .2, etc.
     # We want .3 -> .2 -> .1 -> ""
     def get_log_index(filename):
-        if filename == log_base: return 0
-        return int(filename.split('.')[-1])
+        if filename == log_base:
+            return 0
+        return int(filename.split(".")[-1])
 
     # Sort files by index: .3, .2, .1, (base)
     log_files.sort(key=get_log_index, reverse=True)
-    
+
     if not log_files:
         return Response(content="Log file not found.", media_type="text/plain", status_code=404)
 
@@ -565,8 +615,9 @@ async def download_logs(api_key: str = Depends(get_medusa_key)):
     return StreamingResponse(
         iter_files(),
         media_type="text/plain",
-        headers={"Content-Disposition": "attachment; filename=gorgontarget_full.log"}
+        headers={"Content-Disposition": "attachment; filename=gorgontarget_full.log"},
     )
+
 
 @router.get("/api/v3/system/backup")
 async def get_backups(api_key: str = Depends(get_medusa_key)):

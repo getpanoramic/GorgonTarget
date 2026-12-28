@@ -1,29 +1,41 @@
-from fastapi import APIRouter, Depends, Query
-from typing import List
-from ..utils import get_medusa_key, logger, get_async_client, medusa_headers, build_sonarr_images, extract_id_from_str, generate_deterministic_id
-from ..models_calendar import CalendarEpisode
-import httpx
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import List
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from ..backend import series_id as map_series
+from ..models_calendar import CalendarEpisode
+from ..utils import (
+    build_sonarr_images,
+    get_async_client,
+    get_medusa_key,
+    logger,
+    medusa_headers,
+)
+from .episodes import episode_id as calendar_id
 
 router = APIRouter()
+
 
 def ensure_aware(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
 
+
 @router.get("/api/v3/calendar", response_model=List[CalendarEpisode])
 async def get_calendar(
-    start: str = Query(...), 
-    end: str = Query(...), 
+    start: str | None = None,
+    end: str | None = None,
     unmonitored: bool = Query(False),
     includeSeries: bool = Query(True),
     includeEpisodeFile: bool = Query(False),
     includeEpisodeImages: bool = Query(False),
     tags: str = Query(None),
     api_key: str = Depends(get_medusa_key),
-    client: httpx.AsyncClient = Depends(get_async_client)
+    client: httpx.AsyncClient = Depends(get_async_client),
 ):
     try:
         # In case the dependency provider returns a coroutine instead of the client
@@ -31,59 +43,81 @@ async def get_calendar(
             async_client = await client
         else:
             async_client = client
-        
+
         # Robust date parsing for filtering
         try:
-            start_dt = ensure_aware(datetime.fromisoformat(start.replace("Z", "+00:00")))
-            end_dt = ensure_aware(datetime.fromisoformat(end.replace("Z", "+00:00")))
+            start_dt = (
+                ensure_aware(datetime.fromisoformat(start.replace("Z", "+00:00")))
+                if start
+                else datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            )
+            end_dt = (
+                ensure_aware(datetime.fromisoformat(end.replace("Z", "+00:00")))
+                if end
+                else start_dt + timedelta(days=2)
+            )
         except ValueError:
-            start_dt, end_dt = None, None
+            raise HTTPException(422, "Invalid date range")
+        if start_dt > end_dt:
+            raise HTTPException(422, "Invalid date range")
 
         params = [
             ("category[]", "today"),
             ("category[]", "soon"),
             ("category[]", "later"),
             ("category[]", "missed"),
-            ("paused", "true")
+            *([("paused", "true")] if unmonitored else []),
         ]
-        
-        res = await async_client.get("/api/v2/schedule", params=params, headers=medusa_headers(api_key))
-        if res.status_code != 200: 
+
+        res = await async_client.get(
+            "/api/v2/schedule", params=params, headers=medusa_headers(api_key)
+        )
+        if res.status_code != 200:
             logger.error(f"Calendar fetch failed: {res.status_code} - {res.text}")
-            return []
-            
+            raise HTTPException(res.status_code, "Calendar unavailable")
+
         data = res.json()
         logger.debug(f"DEBUG: Calendar raw data keys: {list(data.keys())}")
-        
+
         # Combine all calendar categories (including 'missed')
-        combined = data.get("today", []) + data.get("soon", []) + data.get("later", []) + data.get("missed", [])
-        
+        combined = (
+            data.get("today", [])
+            + data.get("soon", [])
+            + data.get("later", [])
+            + data.get("missed", [])
+        )
+
         records = []
+        seen = set()
         for item in combined:
-            logger.debug(f"DEBUG: Processing calendar item: {item.get('showName', 'Unknown')} - {item.get('season', '0')}x{item.get('episode', '0')}")
+            if item.get("paused") and not unmonitored:
+                continue
+            logger.debug(
+                f"DEBUG: Processing calendar item: {item.get('showName', 'Unknown')} - {item.get('season', '0')}x{item.get('episode', '0')}"
+            )
             airdate_str = item.get("localAirTime") or item.get("airdate")
             if not airdate_str:
-                logger.debug(f"DEBUG: Skipping item due to missing airdate: {item.get('epName', 'Unknown')}")
+                logger.debug(
+                    f"DEBUG: Skipping item due to missing airdate: {item.get('epName', 'Unknown')}"
+                )
                 continue
-                
+
             # Filter by start/end dates
-            if start_dt and end_dt:
-                try:
-                    airdate_dt = ensure_aware(datetime.fromisoformat(airdate_str.replace("Z", "+00:00")))
-                    if airdate_dt < start_dt or airdate_dt > end_dt:
-                        continue
-                except ValueError:
-                    # Fallback to string comparison if parsing fails
-                    if airdate_str < start or airdate_str > end:
-                        continue
-            elif start and airdate_str < start:
+            try:
+                airdate_dt = ensure_aware(
+                    datetime.fromisoformat(airdate_str.replace("Z", "+00:00"))
+                )
+            except ValueError:
                 continue
-            elif end and airdate_str > end:
+            if not start_dt <= airdate_dt <= end_dt:
                 continue
-                
-            series_id = int(item.get("tvdbid") or extract_id_from_str(item.get("showSlug", "0")) or 0)
+            series_id = (
+                map_series(item["showSlug"])
+                if item.get("showSlug") and item["showSlug"][-1].isdigit()
+                else int(item["tvdbid"])
+            )
             # Use deterministic hash based on unique components to avoid collisions
-            episode_id = generate_deterministic_id(f"{series_id}_{item.get('season', 0)}_{item.get('episode', 0)}")
+            episode_id = calendar_id(series_id, item.get("season", 0), item.get("episode", 0))
 
             # Construct minimal compatible CalendarResource
             record = {
@@ -92,23 +126,35 @@ async def get_calendar(
                 "seasonNumber": item.get("season", 0),
                 "episodeNumber": item.get("episode", 0),
                 "title": item.get("epName", "Unknown Episode"),
-                "airDate": airdate_str.split('T')[0] if airdate_str else None,
-                "airDateUtc": airdate_str,
+                "airDate": airdate_str.split("T")[0] if airdate_str else None,
+                "airDateUtc": airdate_dt.astimezone(timezone.utc).isoformat(),
                 "hasFile": False,
-                "monitored": True,
+                "monitored": not item.get("paused", False),
                 "series": {
                     "id": series_id,
                     "title": item.get("showName", "Unknown"),
                     "status": "continuing",
-                    "year": 2026,
-                    "monitored": True
-                } if includeSeries else None,
-                "images": build_sonarr_images(series_id, api_key) if includeEpisodeImages else []
+                    "year": item.get("year", 0),
+                    "monitored": not item.get("paused", False),
+                }
+                if includeSeries
+                else None,
+                "images": build_sonarr_images(series_id, api_key) if includeEpisodeImages else [],
             }
+            if episode_id in seen:
+                continue
+            seen.add(episode_id)
+            if includeEpisodeFile:
+                from .episodes import episode
+
+                detailed = await episode(episode_id, True, api_key)
+                for field in ("episodeFile", "episodeFileId", "hasFile", "monitored"):
+                    record[field] = detailed.get(field)
             records.append(record)
-            
+
         logger.debug(f"DEBUG: Returning {len(records)} calendar records.")
         return records
-    except Exception as e:
-        logger.error(f"Calendar exception: {str(e)}")
-        return []
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(502, "Invalid calendar data")

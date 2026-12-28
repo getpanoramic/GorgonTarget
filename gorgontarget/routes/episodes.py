@@ -1,222 +1,332 @@
 import asyncio
-from fastapi import APIRouter, Depends, Query, HTTPException, Request
-from typing import List, Optional
-from ..utils import get_medusa_key, logger, extract_clean_integer_id, parse_medusa_size, async_client, medusa_headers, build_sonarr_images, extract_id_from_str, format_date_to_iso
+import json
+import re
+from collections import defaultdict
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, PositiveInt
+
+from ..backend import (
+    api,
+    database,
+    decode,
+    records,
+    request,
+    save,
+    scope,
+    series_id,
+    slug_for,
+    slug_of,
+    stable,
+)
 from ..client import MedusaClient
 from ..translator import MedusaTranslator
-from ..cache import episode_series_map
+from ..utils import (
+    async_client,
+    build_sonarr_images,
+    extract_id_from_str,
+    get_medusa_key,
+    logger,
+    medusa_headers,
+)
 
 router = APIRouter()
+auth = Depends(get_medusa_key)
+
+
+def episode_id(sid, season, number):
+    return stable(f"episode:{sid}:{season}:{number}")
+
+
+def identity(sid, ep):
+    if type(ep.get("id")) is int and ep["id"] > 0:
+        return ep["id"]
+    return episode_id(sid, ep["season"], ep["episode"])
+
+
+def code(ep):
+    slug = ep.get("slug") or f"s{ep['season']:02d}e{ep['episode']:02d}"
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+        raise HTTPException(502, "Unexpected episode slug")
+    return slug
+
+
+def file_info(sid, ep):
+    file = ep.get("file") or {}
+    path = file.get("location")
+    if not path:
+        return None
+    size = file.get("size") or 0
+    return dict(
+        id=stable(f"file:{sid}:{path}"),
+        seriesId=sid,
+        seasonNumber=ep["season"],
+        path=path,
+        relativePath=file.get("name") or path.split("/")[-1],
+        size=int(size) if str(size).isdigit() else MedusaTranslator.parse_size_to_bytes(size),
+        quality={
+            "quality": {"id": ep.get("quality") or 0, "name": str(ep.get("quality") or "Unknown")},
+            "revision": {"version": 1, "real": 0, "isRepack": False},
+        },
+        customFormats=[],
+        customFormatScore=0,
+        qualityCutoffNotMet=False,
+        releaseType="unknown",
+    )
+
+
+def render(sid, ep, include=False):
+    row = MedusaTranslator.to_sonarr_episode(ep, sid)
+    if not isinstance(row, dict):
+        row = row.dict()
+    if "season" in ep and "episode" in ep:
+        file = file_info(sid, ep)
+        row.update(
+            id=identity(sid, ep),
+            hasFile=bool(file),
+            episodeFileId=file["id"] if file else 0,
+            monitored=str(ep.get("status", "")).lower() not in ("ignored", "skipped"),
+            episodeFile=file,
+        )
+    if not include:
+        row.pop("episodeFile", None)
+    row.pop("series", None)
+    return row
+
+
+async def load(key, sid, client):
+    episodes = await client.get_episodes(sid)
+    entries = []
+    owner = scope(key)
+    for ep in episodes:
+        if "season" not in ep or "episode" not in ep:
+            continue
+        ref = json.dumps([sid, code(ep)])
+        entries.append((owner, "ep", identity(sid, ep), ref))
+        file = file_info(sid, ep)
+        if file:
+            entries.append((owner, "file", file["id"], ref))
+    if entries:
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            unique = {}
+            for owner, kind, i, ref in entries:
+                if kind != "ep":
+                    continue
+                previous = db.execute(
+                    "SELECT data FROM records WHERE scope=? AND kind=? AND id=?", (owner, kind, i)
+                ).fetchone()
+                if unique.setdefault(i, ref) != ref or (previous and previous[0] != ref):
+                    raise HTTPException(409, "Ambiguous episode identifier")
+            db.executemany("INSERT OR REPLACE INTO records VALUES (?,?,?,?)", entries)
+    return episodes
+
+
+async def find(key, ids, kind="ep"):
+    if not ids:
+        raise HTTPException(422, "Missing identifiers")
+    client = MedusaClient(key)
+    refs = {i: records(key, kind, i) for i in dict.fromkeys(ids)}
+    result = {}
+    if all(refs.values()):
+
+        async def fetch(i):
+            sid, slug = refs[i][0]
+            raw = await api(key, "GET", f"series/{slug_for(key, sid)}/episodes/{slug}")
+            ref = identity(sid, raw) if kind == "ep" else (file_info(sid, raw) or {}).get("id")
+            if ref != i:
+                raise HTTPException(404, "Stale episode or file")
+            result[i] = (sid, raw)
+
+        for offset in range(0, len(ids), 8):
+            await asyncio.gather(*(fetch(i) for i in ids[offset : offset + 8]))
+    else:
+        shows = await client.get_all_series()
+        for start in range(0, len(shows), 6):
+            sids = [series_id(slug_of(x)) for x in shows[start : start + 6]]
+            groups = await asyncio.gather(*(load(key, s, client) for s in sids))
+            for sid, episodes in zip(sids, groups):
+                for ep in episodes:
+                    if kind == "file":
+                        i = (file_info(sid, ep) or {}).get("id")
+                    elif "season" in ep:
+                        i = identity(sid, ep)
+                    else:
+                        i = ep.get("id")
+                    if isinstance(i, int) and i in refs:
+                        result[i] = (sid, ep)
+            if len(result) == len(refs):
+                break
+    if len(result) != len(refs):
+        raise HTTPException(404, "Episode or file not found")
+    return {i: result[i] for i in refs}
+
 
 @router.get("/api/v3/episode")
 async def get_episodes(
-    seriesId: Optional[int] = Query(None),
-    seriesid: Optional[int] = Query(None),
-    episodeIds: Optional[List[int]] = Query(None),
-    includeEpisodeFile: bool = Query(False),
-    api_key: str = Depends(get_medusa_key)
+    seriesId: int | None = None,
+    seriesid: int | None = None,
+    episodeIds: list[int] | None = Query(None),
+    seasonNumber: int | None = None,
+    includeEpisodeFile: bool = False,
+    episodeFileId: int | None = None,
+    includeSeries: bool = False,
+    includeImages: bool = False,
+    key: str = auth,
 ):
-    client = MedusaClient(api_key)
-    
+    sid = seriesId or seriesid
+    if episodeFileId and not sid:
+        sid = (await find(key, [episodeFileId], "file"))[episodeFileId][0]
     if episodeIds:
-        shows = await client.get_all_series()
-        all_translated_episodes = []
-        
-        # Concurrent fetching of episodes for all shows
-        series_ids = [extract_clean_integer_id(show) for show in shows]
-        all_episodes_data = await asyncio.gather(*[client.get_episodes(s_id) for s_id in series_ids])
-        
-        for i, medusa_episodes in enumerate(all_episodes_data):
-            s_id = series_ids[i]
-            for ep in medusa_episodes:
-                translated = MedusaTranslator.to_sonarr_episode(ep, s_id)
-                if translated["id"] in episodeIds:
-                    episode_dict = translated
-                    if not includeEpisodeFile:
-                        episode_dict.pop("episodeFile", None)
-                    all_translated_episodes.append(episode_dict)
-        return all_translated_episodes
-    
-    target_id = seriesId or seriesid
-    if not target_id: return []
-    
-    medusa_episodes = await client.get_episodes(target_id)
-    logger.debug(f"DEBUG: Retrieved {len(medusa_episodes)} raw episodes from Medusa for series {target_id}.")
-    if medusa_episodes:
-        logger.debug(f"DEBUG: Sample raw episode: {medusa_episodes[0]}")
+        rows = (await find(key, episodeIds)).values()
+    elif sid:
+        rows = [(sid, ep) for ep in await load(key, sid, MedusaClient(key))]
+    else:
+        return []
+    result = []
+    shows = {}
+    for s, e in rows:
+        if sid and s != sid or seasonNumber is not None and seasonNumber != e.get("season"):
+            continue
+        row = render(s, e, includeEpisodeFile)
+        if episodeFileId and row["episodeFileId"] != episodeFileId:
+            continue
+        if includeSeries:
+            if s not in shows:
+                from ..backend import config
+                from .library import profiles
+                from .series import translate
 
-    translated_episodes = []
-    for ep in medusa_episodes:
-        episode = MedusaTranslator.to_sonarr_episode(ep, target_id)
-        if not includeEpisodeFile:
-            episode.pop("episodeFile", None)
-        translated_episodes.append(episode)
-        
-    logger.debug(f"DEBUG: Returning {len(translated_episodes)} episodes. Sample: {translated_episodes[0] if translated_episodes else 'None'}")
-    return translated_episodes
+                shows[s] = translate(
+                    await MedusaClient(key).get_series_by_id(s), profiles(key, await config(key))
+                )
+            row["series"] = shows[s]
+        else:
+            row.pop("series", None)
+        if not includeImages:
+            row.pop("images", None)
+        result.append(row)
+    return result
 
-@router.get("/api/v3/episode/{episode_id}")
-async def get_single_episode(episode_id: int, includeEpisodeFile: bool = Query(False), api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"get_single_episode requested for ID: {episode_id}")
-    client = MedusaClient(api_key)
-    shows = await client.get_all_series()
-    series_ids = [extract_clean_integer_id(show) for show in shows]
-    
-    # Concurrent fetching of episodes for all shows
-    all_episodes_data = await asyncio.gather(*[client.get_episodes(s_id) for s_id in series_ids])
-    
-    for i, episodes in enumerate(all_episodes_data):
-        series_id = series_ids[i]
-        for ep in episodes:
-            translated = MedusaTranslator.to_sonarr_episode(ep, series_id)
-            if translated["id"] == episode_id:
-                ep_dict = translated
-                
-                compliant_ep = {
-                    "id": ep_dict.get("id", episode_id),
-                    "seriesId": ep_dict.get("seriesId", series_id),
-                    "tvdbId": ep_dict.get("tvdbId", 0),
-                    "episodeFileId": ep_dict.get("episodeFileId", 0),
-                    "seasonNumber": ep_dict.get("seasonNumber", 0),
-                    "episodeNumber": ep_dict.get("episodeNumber", 0),
-                    "title": ep_dict.get("title", "Unknown"),
-                    "airDate": ep_dict.get("airDate"),
-                    "airDateUtc": ep_dict.get("airDateUtc"),
-                    "runtime": ep_dict.get("runtime", 0),
-                    "hasFile": ep_dict.get("hasFile", False),
-                    "monitored": ep_dict.get("monitored", True)
-                }
 
-                # Always ensure episodeFile key exists
-                compliant_ep["episodeFile"] = None
-                if includeEpisodeFile and ep_dict.get("episodeFile"):
-                    ef = ep_dict["episodeFile"]
-                    compliant_ep["episodeFile"] = {
-                        "id": ef.get("id", 0),
-                        "seriesId": series_id,
-                        "seasonNumber": ef.get("seasonNumber", compliant_ep["seasonNumber"]),
-                        "relativePath": str(ef.get("relativePath") or "unknown/path"),
-                        "path": str(ef.get("path") or "/unknown/path"),
-                        "size": int(ef.get("size", 0)),
-                        "dateAdded": ef.get("dateAdded", "2026-01-01T00:00:00Z"),
-                        "quality": {
-                            "quality": {"id": 1, "name": "HDTV-1080p", "source": "hdtv", "resolution": 1080},
-                            "revision": {"version": 1, "real": False, "isRepack": False}
-                        }
-                    }
+class Toggle(BaseModel):
+    monitored: bool
 
-                logger.debug(f"get_single_episode returning: {compliant_ep}")
-                return compliant_ep
-            else:
-                # Trace logging to debug ID mismatch
-                logger.debug(f"Skipping episode ID match: requested={episode_id}, found={translated.id} (series={series_id})")
-    
-    logger.debug(f"get_single_episode: Episode {episode_id} not found.")
-    raise HTTPException(status_code=404, detail="Episode not found")
+
+class Monitor(Toggle):
+    episodeIds: list[PositiveInt] = Field(min_length=1)
+
+
+@router.put("/api/v3/episode/monitor")
+async def monitor(body: Monitor, key: str = auth):
+    selected = await find(key, body.episodeIds)
+    patches = defaultdict(dict)
+    for i, (sid, ep) in selected.items():
+        state = str(ep.get("status", "")).lower()
+        if render(sid, ep)["monitored"] == body.monitored:
+            continue
+        if state not in {"wanted", "skipped", "ignored"} or file_info(sid, ep):
+            raise HTTPException(409, f"Cannot change {state} episode {i} without losing state")
+        patches[sid][code(ep)] = {"status": 3 if body.monitored else 5}
+    failures = {}
+    for sid, patch in patches.items():
+        try:
+            statuses = await api(key, "PATCH", f"series/{slug_for(key, sid)}/episodes", json=patch)
+            for slug in patch:
+                status = (statuses or {}).get(slug, {}).get("status", 502)
+                if status != 200:
+                    failures[sid, slug] = status
+        except HTTPException as e:
+            for slug in patch:
+                failures[sid, slug] = e.status_code
+    output = []
+    for i, (sid, ep) in selected.items():
+        slug = code(ep)
+        if slug in patches[sid] and (sid, slug) not in failures:
+            try:
+                ep = await api(key, "GET", f"series/{slug_for(key, sid)}/episodes/{slug}")
+                if render(sid, ep)["monitored"] != body.monitored:
+                    failures[sid, slug] = 502
+            except HTTPException as e:
+                failures[sid, slug] = e.status_code
+        output.append(
+            {"id": i, "statusCode": failures[sid, slug]}
+            if (sid, slug) in failures
+            else render(sid, ep)
+        )
+    if failures:
+        return JSONResponse(output, status_code=207)
+    return output
+
+
+@router.put("/api/v3/episode/{id}")
+async def edit_episode(id: PositiveInt, body: Toggle, key: str = auth):
+    rows = await monitor(Monitor(episodeIds=[id], monitored=body.monitored), key)
+    if isinstance(rows, JSONResponse):
+        raise HTTPException(json.loads(rows.body)[0]["statusCode"], "Episode change failed")
+    return rows[0]
+
+
+@router.get("/api/v3/episode/{id}")
+async def episode(id: int, includeEpisodeFile: bool = False, key: str = auth):
+    return render(*(await find(key, [id]))[id], includeEpisodeFile)
+
 
 @router.get("/api/v3/episodefile")
-async def get_episode_files(
-    seriesId: Optional[int] = Query(None), 
-    seriesid: Optional[int] = Query(None),
-    api_key: str = Depends(get_medusa_key)
+async def files(
+    seriesId: int | None = None,
+    seriesid: int | None = None,
+    episodeFileIds: list[int] | None = Query(None),
+    key: str = auth,
 ):
-    logger.debug(f"get_episode_files requested with seriesId={seriesId}, seriesid={seriesid}")
-    target_id = seriesId or seriesid
-    if not target_id: 
-        logger.debug("get_episode_files called without a valid seriesId, returning empty.")
+    sid = seriesId or seriesid
+    if episodeFileIds:
+        rows = (await find(key, episodeFileIds, "file")).values()
+    elif sid:
+        rows = [(sid, ep) for ep in await load(key, sid, MedusaClient(key))]
+    else:
         return []
-    
-    client = MedusaClient(api_key)
-    medusa_episodes = await client.get_episodes(target_id)
-    
-    episode_files = []
-    for ep in medusa_episodes:
-        # Improved forensic logging
-        logger.debug(f"DEBUG: Processing ep {ep.get('season')}x{ep.get('episode')} - Raw keys: {list(ep.keys())}")
-        
-        status = str(ep.get("status", "")).lower()
-        # Correctly extract location from nested 'file' object
-        file_node = ep.get("file")
-        if isinstance(file_node, dict):
-            location = file_node.get("location") or file_node.get("name")
-        else:
-            location = ep.get("location")
-            
-        logger.debug(f"DEBUG: Checking ep status='{status}', resolved_location='{location}' for ep_id: {ep.get('id')}")
-        
-        ep_id = extract_clean_integer_id({"id": ep.get("id")})
-        
-        # Include all episodes; set file fields to None if no location exists
-        # Force all fields to non-None values to satisfy Bazarr schema requirements.
-        episode_files.append({
-            "id": int(ep_id),
-            "seriesId": int(target_id),
-            "seasonNumber": int(ep.get("season", 0)),
-            "episodeIds": [int(ep_id)],
-            "relativePath": str(location or "/unknown/path"),
-            "path": str(location or "/unknown/path"),
-            "size": int(parse_medusa_size(file_node.get("size", "0 B")) if isinstance(file_node, dict) else parse_medusa_size(ep.get("size", "0 B"))),
-            "dateAdded": str(ep.get("date", "2026-01-01T00:00:00Z")),
-            "quality": {
-                "quality": {
-                    "id": 1,
-                    "name": str(ep.get("quality", "128")),
-                    "source": "hdtv",
-                    "resolution": 1080
-                },
-                "revision": {
-                    "version": 1,
-                    "real": False,
-                    "isRepack": False
-                }
-            }
-        })
-        
-    logger.debug(f"get_episode_files returning {len(episode_files)} files for series {target_id}")
-    return episode_files
+    return list({f["id"]: f for s, ep in rows if (f := file_info(s, ep))}.values())
 
-@router.get("/api/v3/episodefile/{id}")
-async def get_episode_file(id: int, api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"get_episode_file requested for ID: {id}")
-    # TODO: Implement retrieval for specific episode file
-    return {"id": id, "path": "/placeholder/path"}
-
-@router.delete("/api/v3/episodefile/{id}")
-async def delete_episode_file(id: int, api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"delete_episode_file requested for ID: {id}")
-    # TODO: Implement deletion
-    return {"status": "success"}
 
 @router.delete("/api/v3/episodefile/bulk")
-async def delete_episode_files_bulk(episodeFileIds: List[int] = Query(...), api_key: str = Depends(get_medusa_key)):
-    logger.debug(f"delete_episode_files_bulk requested for IDs: {episodeFileIds}")
-    # TODO: Implement bulk deletion
-    return [{"id": id, "status": "success"} for id in episodeFileIds]
+async def delete_bulk(key: str = auth):
+    raise HTTPException(501, "Medusa does not provide file-only deletion")
+
+
+@router.delete("/api/v3/episodefile/{id}")
+async def delete_file(id: int, key: str = auth):
+    return await delete_bulk(key)
+
+
+@router.get("/api/v3/episodefile/{id}")
+async def get_file(id: int, key: str = auth):
+    return file_info(*(await find(key, [id], "file"))[id])
 
 
 @router.get("/api/v3/wanted/missing")
-async def get_wanted_missing(page: int = Query(1), pageSize: int = Query(20), api_key: str = Depends(get_medusa_key)):
+async def get_wanted_missing(
+    page: int = Query(1), pageSize: int = Query(20), api_key: str = Depends(get_medusa_key)
+):
     try:
         params = {"period": "all", "status": "all"}
-        res = await async_client.get("/api/v2/internal/getEpisodeBacklog", params=params, headers=medusa_headers(api_key))
-        
-        if res.status_code != 200: 
+        res = await async_client.get(
+            "/api/v2/internal/getEpisodeBacklog", params=params, headers=medusa_headers(api_key)
+        )
+
+        if res.status_code != 200:
             return {"page": 1, "pageSize": pageSize, "totalRecords": 0, "records": []}
-        
+
         data = res.json()
-        
+
         records = []
         for show in data:
             series_id = int(extract_id_from_str(show.get("slug", "0")) or 0)
             show_name = show.get("name", "Unknown Show")
-            
+
             for ep in show.get("episodes", []):
-                ep_id = MedusaTranslator.extract_clean_integer_id(ep)
-                if ep_id == 0:
-                    ep_key = f"{show.get('slug', '0')}-{ep.get('season', 0)}-{ep.get('episode', 0)}"
-                    ep_id = abs(hash(ep_key)) % 100000000
-                    if ep_id == 0: ep_id = 1
-                
+                ep_id = episode_id(series_id, ep.get("season", 0), ep.get("episode", 0))
                 # Strict Sonarr v3 schema mapping
                 record = {
                     "id": ep_id,
@@ -240,8 +350,13 @@ async def get_wanted_missing(page: int = Query(1), pageSize: int = Query(20), ap
                         "size": 0,
                         "dateAdded": "2026-07-17T00:00:00Z",
                         "quality": {
-                            "quality": {"id": 1, "name": "Unknown", "source": "unknown", "resolution": 0},
-                            "revision": {"version": 1, "real": 0, "isRepack": False}
+                            "quality": {
+                                "id": 1,
+                                "name": "Unknown",
+                                "source": "unknown",
+                                "resolution": 0,
+                            },
+                            "revision": {"version": 1, "real": 0, "isRepack": False},
                         },
                         "customFormats": [],
                         "customFormatScore": 0,
@@ -256,9 +371,9 @@ async def get_wanted_missing(page: int = Query(1), pageSize: int = Query(20), ap
                             "videoBitrate": 0,
                             "videoCodec": None,
                             "videoFps": 0,
-                            "resolution": None
+                            "resolution": None,
                         },
-                        "qualityCutoffNotMet": True
+                        "qualityCutoffNotMet": True,
                     },
                     "series": {
                         "id": series_id,
@@ -267,40 +382,43 @@ async def get_wanted_missing(page: int = Query(1), pageSize: int = Query(20), ap
                         "images": build_sonarr_images(series_id, api_key=api_key),
                         "sortTitle": show_name,
                         "year": 2026,
-                        "path": "/dev/null"
+                        "path": "/dev/null",
                     },
-                    "images": build_sonarr_images(series_id, api_key=api_key)
+                    "images": build_sonarr_images(series_id, api_key=api_key),
                 }
                 records.append(record)
-        
+
         return {
             "page": page,
             "pageSize": pageSize,
             "totalRecords": len(records),
-            "records": records
+            "records": records,
         }
     except Exception as e:
         logger.error(f"Wanted missing exception: {str(e)}")
         return {"page": 1, "pageSize": pageSize, "totalRecords": 0, "records": []}
 
+
 @router.get("/api/v3/wanted/missing/{id}")
 async def get_wanted_missing_by_id(id: int, api_key: str = Depends(get_medusa_key)):
     try:
         params = {"period": "all", "status": "all"}
-        res = await async_client.get("/api/v2/internal/getEpisodeBacklog", params=params, headers=medusa_headers(api_key))
-        
-        if res.status_code != 200: 
+        res = await async_client.get(
+            "/api/v2/internal/getEpisodeBacklog", params=params, headers=medusa_headers(api_key)
+        )
+
+        if res.status_code != 200:
             raise HTTPException(status_code=404, detail="Not found")
-        
+
         data = res.json()
-        
+
         for show in data:
             series_id = int(extract_id_from_str(show.get("slug", "0")) or 0)
             show_name = show.get("name", "Unknown Show")
-            
+
             for ep in show.get("episodes", []):
                 # Use the same translator logic for deterministic ID matching
-                ep_id = MedusaTranslator.extract_clean_integer_id(ep)
+                ep_id = episode_id(series_id, ep.get("season", 0), ep.get("episode", 0))
                 if ep_id == id:
                     return {
                         "id": ep_id,
@@ -319,11 +437,11 @@ async def get_wanted_missing_by_id(id: int, api_key: str = Depends(get_medusa_ke
                             "id": series_id,
                             "title": show_name,
                             "status": "continuing",
-                            "images": build_sonarr_images(series_id, api_key=api_key)
+                            "images": build_sonarr_images(series_id, api_key=api_key),
                         },
-                        "images": build_sonarr_images(series_id, api_key=api_key)
+                        "images": build_sonarr_images(series_id, api_key=api_key),
                     }
-        
+
         raise HTTPException(status_code=404, detail="Episode not found")
     except HTTPException:
         raise
@@ -331,25 +449,30 @@ async def get_wanted_missing_by_id(id: int, api_key: str = Depends(get_medusa_ke
         logger.error(f"Wanted missing by ID exception: {str(e)}")
         raise HTTPException(status_code=500, detail="Internal server error")
 
+
 @router.get("/api/v3/parse")
 async def parse_title(title: str = Query(...), api_key: str = Depends(get_medusa_key)):
     try:
         # Call Medusa's guessit endpoint
         params = {"release": title}
-        res = await async_client.get("/api/v2/guessit", params=params, headers=medusa_headers(api_key))
-        
+        res = await async_client.get(
+            "/api/v2/guessit", params=params, headers=medusa_headers(api_key)
+        )
+
         if res.status_code != 200:
             raise HTTPException(status_code=res.status_code, detail="Failed to parse title")
-            
+
         data = res.json()
         logger.debug(f"DEBUG: FORENSIC Medusa guessit response: {data}")
         parsed = data.get("parse", {})
         show_info = data.get("show", {})
-        
+
         quality_str = parsed.get("quality") or parsed.get("screen_size", "unknown")
         year = parsed.get("year") or show_info.get("year", {}).get("start") or 0
-        logger.debug(f"DEBUG: Parsed values: quality={quality_str}, year={year}, title={parsed.get('title')}, language={show_info.get('language')}, proper={parsed.get('proper_tag')}")
-        
+        logger.debug(
+            f"DEBUG: Parsed values: quality={quality_str}, year={year}, title={parsed.get('title')}, language={show_info.get('language')}, proper={parsed.get('proper_tag')}"
+        )
+
         # Build base structure based on the provided comprehensive schema
         response = {
             "id": 1,
@@ -358,27 +481,34 @@ async def parse_title(title: str = Query(...), api_key: str = Depends(get_medusa
                 "releaseTitle": title,
                 "seriesTitle": parsed.get("title"),
                 "seriesTitleInfo": {
-                    "title": parsed.get("title"), 
+                    "title": parsed.get("title"),
                     "titleWithoutYear": parsed.get("title"),
                     "year": year,
-                    "allTitles": [parsed.get("title")] if parsed.get("title") else []
+                    "allTitles": [parsed.get("title")] if parsed.get("title") else [],
                 },
                 "quality": {
                     "quality": {
-                        "id": 1, 
-                        "name": quality_str, 
-                        "source": "unknown", 
-                        "resolution": 1080 if "1080" in quality_str else 720 if "720" in quality_str else 0
+                        "id": 1,
+                        "name": quality_str,
+                        "source": "unknown",
+                        "resolution": 1080
+                        if "1080" in quality_str
+                        else 720
+                        if "720" in quality_str
+                        else 0,
                     },
                     "revision": {
-                        "version": 1, 
-                        "real": "REAL" in title.upper() or parsed.get("proper_tag") == "REAL", 
-                        "isRepack": "REPACK" in title.upper() or parsed.get("proper_tag") == "REPACK"
-                    }
+                        "version": 1,
+                        "real": "REAL" in title.upper() or parsed.get("proper_tag") == "REAL",
+                        "isRepack": "REPACK" in title.upper()
+                        or parsed.get("proper_tag") == "REPACK",
+                    },
                 },
                 "edition": parsed.get("proper_tag") or "",
                 "seasonNumber": parsed.get("season", 1),
-                "episodeNumbers": parsed.get("episode") if isinstance(parsed.get("episode"), list) else ([parsed.get("episode")] if parsed.get("episode") is not None else []),
+                "episodeNumbers": parsed.get("episode")
+                if isinstance(parsed.get("episode"), list)
+                else ([parsed.get("episode")] if parsed.get("episode") is not None else []),
                 "absoluteEpisodeNumbers": [],
                 "specialAbsoluteEpisodeNumbers": [],
                 "languages": [{"id": 1, "name": show_info.get("language", "English")}],
@@ -390,7 +520,7 @@ async def parse_title(title: str = Query(...), api_key: str = Depends(get_medusa
                 "isSplitEpisode": False,
                 "isMiniSeries": False,
                 "special": False,
-                "releaseType": "episode" if parsed.get("type") == "episode" else "unknown"
+                "releaseType": "episode" if parsed.get("type") == "episode" else "unknown",
             },
             "series": {
                 "id": 1,
@@ -408,9 +538,12 @@ async def parse_title(title: str = Query(...), api_key: str = Depends(get_medusa
                     "ignoreEpisodesWithoutFiles": True,
                     "monitor": "unknown",
                     "searchForMissingEpisodes": True,
-                    "searchForCutoffUnmetEpisodes": True
+                    "searchForCutoffUnmetEpisodes": True,
                 },
-                "ratings": {"votes": show_info.get("rating", {}).get("imdb", {}).get("votes", 0), "value": float(show_info.get("rating", {}).get("imdb", {}).get("rating", 0))},
+                "ratings": {
+                    "votes": show_info.get("rating", {}).get("imdb", {}).get("votes", 0),
+                    "value": float(show_info.get("rating", {}).get("imdb", {}).get("rating", 0)),
+                },
                 "statistics": {
                     "seasonCount": 0,
                     "episodeFileCount": 0,
@@ -418,308 +551,117 @@ async def parse_title(title: str = Query(...), api_key: str = Depends(get_medusa
                     "totalEpisodeCount": 0,
                     "sizeOnDisk": 0,
                     "releaseGroups": [],
-                    "percentOfEpisodes": 0
-                }
+                    "percentOfEpisodes": 0,
+                },
             },
             "episodes": [],
             "languages": [{"id": 1, "name": show_info.get("language", "English")}],
             "customFormats": [],
-            "customFormatScore": 0
+            "customFormatScore": 0,
         }
-        
+
         return response
     except Exception as e:
         logger.error(f"Parse exception: {str(e)}")
         raise HTTPException(status_code=500, detail="Internal server error")
 
-@router.post("/api/v3/release")
-async def download_release(release: dict, api_key: str = Depends(get_medusa_key)):
-    # The UI payload is often nested: {'release': {...}}
-    data = release.get("release", release)
-    
-    # Extract indexerId/guid. UI uses indexerId, we need provider name for pickManualSearch
-    indexer_id = data.get("indexerId")
-    identifier = data.get("guid") 
-    
-    logger.debug(f"DEBUG: download_release raw data: {data}")
-
-    # Resolve provider name from indexerId
-    provider = None
-    
-    # Try fetching providers to map ID to name
-    try:
-        providers_res = await async_client.get("/api/v2/providers", headers=medusa_headers(api_key))
-        if providers_res.status_code == 200:
-            providers = providers_res.json()
-            # If indexerId is a number, try to match by index
-            if isinstance(indexer_id, int):
-                if 0 <= indexer_id < len(providers):
-                    provider = providers[indexer_id].get("id")
-            else:
-                # Try match by ID string
-                for p in providers:
-                    if str(p.get("id")) == str(indexer_id):
-                        provider = p.get("id")
-                        break
-    except Exception as e:
-        logger.error(f"Failed to resolve provider: {e}")
-    
-    # Fallback to direct mapping if resolution failed
-    if not provider:
-        provider = data.get("indexer") or str(indexer_id)
-    
-    if not provider or not identifier:
-        logger.error(f"Missing provider or identifier in: {data}")
-        raise HTTPException(status_code=400, detail=f"Missing provider or identifier. Data keys: {data.keys()}")
-        
-    # Triggering the GET request to Medusa
-    params = {"provider": provider, "identifier": identifier}
-    logger.debug(f"DEBUG: Triggering download for provider: {provider}, identifier: {identifier}")
-    
-    res = await async_client.get("/home/pickManualSearch", params=params, headers=medusa_headers(api_key), follow_redirects=True)
-    
-    # 200 is success
-    if res.status_code != 200:
-        logger.error(f"Download trigger failed: {res.status_code} {res.text}")
-        raise HTTPException(status_code=500, detail=f"Failed to trigger download: {res.text}")
-    
-    return {"status": "success"}
 
 @router.get("/api/v3/release")
-async def interactive_search(episodeId: int = Query(...), api_key: str = Depends(get_medusa_key)):
-    logger.error(f"DEBUG: interactive_search CALLED with episodeId: {episodeId}")
-    try:
-        from ..cache import search_cache
-        cached_results = await search_cache.get(f"search_{episodeId}")
-        if cached_results:
-            logger.debug(f"DEBUG: Returning cached results for {episodeId}")
-            return cached_results
+async def releases(
+    episodeId: int | None = None,
+    seriesId: int | None = None,
+    seasonNumber: int | None = None,
+    key: str = auth,
+):
+    if episodeId:
+        sid, ep = (await find(key, [episodeId]))[episodeId]
+        search = {"episodes": [code(ep)]}
+        filters = {"season": ep["season"], "episode": ep["episode"]}
+    elif seriesId and seasonNumber is not None and seasonNumber >= 0:
+        sid = seriesId
+        search = {"season": [f"s{seasonNumber:02d}"]}
+        filters = {"season": seasonNumber}
+    else:
+        raise HTTPException(422, "Select an episode or a series and season")
+    slug = slug_for(key, sid)
+    await api(key, "PUT", "search/manual", json={"showSlug": slug, **search})
+    providers = await api(key, "GET", "providers")
 
-        # 1. Fetch episode details
-        client = MedusaClient(api_key)
-        shows = await client.get_all_series()
-        
-        target_ep = None
-        target_series = None
-        
-        for show in shows:
-            series_id = extract_clean_integer_id(show)
-            episodes = await client.get_episodes(series_id)
-            for ep in episodes:
-                translated = MedusaTranslator.to_sonarr_episode(ep, series_id)
-                if translated.id == episodeId:
-                    target_ep = ep
-                    target_series = show
-                    break
-            if target_ep: break
-            
-        if not target_ep:
-            raise HTTPException(status_code=404, detail="Episode not found")
-            
-        # 2. Trigger manual search in Medusa
-        series_data = await client.get_series_by_id(extract_clean_integer_id(target_series))
-        slug = series_data.get("id", {}).get("slug") or str(extract_clean_integer_id(target_series))
-        
-        season = target_ep.get("season")
-        episode = target_ep.get("episode")
-        
-        payload = {
-            "showSlug": slug,
-            "options": {},
-            "episodes": [f"s{season:02d}e{episode:02d}"]
-        }
-        logger.debug(f"DEBUG: Triggering manual search for slug: {slug}, season: {season}, episode: {episode}")
-        
-        res = await async_client.put("/api/v2/search/manual", json=payload, headers=medusa_headers(api_key))
-        if res.status_code != 202:
-            logger.error(f"Failed to trigger manual search: {res.status_code} {res.text}")
-            raise HTTPException(status_code=500, detail=f"Failed to trigger manual search: {res.text}")
-            
-        # 3. Poll for results from all enabled providers
-        providers_res = await async_client.get("/api/v2/providers", headers=medusa_headers(api_key))
-        enabled_providers = [p.get("id") for p in providers_res.json()] if providers_res.status_code == 200 else []
-        logger.debug(f"DEBUG: Enabled providers: {enabled_providers}")
-        
-        results = []
-        # Polling: Ensure we wait for a reasonable amount of time for all providers
-        # 6 attempts, 3-second interval = 18 seconds total max.
-        # We wait for the full duration to ensure all indexers have time to report.
-        for poll_attempt in range(6):
-            await asyncio.sleep(3)
-            logger.debug(f"DEBUG: Polling attempt {poll_attempt + 1}")
-            
-            # Fetch all providers in parallel
-            tasks = [
-                async_client.get(
-                    f"/api/v2/providers/{provider_id}/results",
-                    params={"limit": 100, "showslug": slug, "season": season, "episode": episode, "page": 1},
-                    headers=medusa_headers(api_key)
-                ) for provider_id in enabled_providers
-            ]
-            responses = await asyncio.gather(*tasks, return_exceptions=True)
-            
-            for res in responses:
-                if isinstance(res, Exception):
+    async def results(provider):
+        pid = provider["id"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(pid)):
+            return []
+        return await api(
+            key,
+            "GET",
+            f"providers/{pid}/results",
+            params={"showslug": slug, **filters, "limit": 100},
+        )
+
+    enabled = [p for p in providers if p.get("enabled", True)]
+    output = {}
+    for delay in (0, 0.5, 1, 2, 4):
+        if not enabled:
+            break
+        await asyncio.sleep(delay)
+        groups = await asyncio.gather(*(results(p) for p in enabled))
+        for provider, group in zip(enabled, groups):
+            pid = provider["id"]
+            for row in group:
+                if row.get("showSlug") != slug or row.get("season") != filters["season"]:
                     continue
-                
-                if res.status_code == 200:
-                    provider_results = res.json()
-                    if isinstance(provider_results, list):
-                        # Add results if not already present (based on identifier)
-                        for new_res in provider_results:
-                            if not any(r.get("identifier") == new_res.get("identifier") for r in results):
-                                results.append(new_res)
-        
-        logger.debug(f"DEBUG: Total results aggregated: {len(results)}")
-        
-        if results:
-            from datetime import datetime
-            
-            def map_release(i, r):
-                pub_date = r.get("pubdate")
-                age_days = 0
-                if pub_date:
-                    try:
-                        # Handle potential timezone offsets by stripping them for naive parsing
-                        pub_dt = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
-                        age_days = (datetime.now(pub_dt.tzinfo) - pub_dt).days
-                    except: pass
-                
-                release_str = r.get("release", "")
-                is_repack = "REPACK" in release_str.upper()
-                is_real = "REAL" in release_str.upper()
-                
-                return {
-                    "id": i + 1,
-                    "guid": f"Medusa-{r.get('provider', {}).get('name')}-{r.get('identifier')}",
-                    "title": release_str,
-                    "indexerId": i,
-                    "indexer": r.get("provider", {}).get("name", "Unknown"),
-                    "seriesId": r.get("seriesId"),
-                    "episodeIds": [episodeId],
-                    "quality": {
+                if episodeId and row.get("episodes") and ep["episode"] not in row["episodes"]:
+                    continue
+                ident = row["identifier"]
+                guid = f"{pid}:{ident}"
+                mapped = stable(guid)
+                save(key, "release", dict(id=mapped, guid=guid, provider=pid, identifier=ident))
+                output[guid] = dict(
+                    id=mapped,
+                    guid=guid,
+                    indexer=provider.get("name", str(pid)),
+                    indexerId=stable(pid),
+                    title=row.get("release"),
+                    seriesId=sid,
+                    episodeIds=[episodeId]
+                    if episodeId
+                    else [episode_id(sid, seasonNumber, n) for n in row.get("episodes", [])],
+                    size=row.get("size"),
+                    publishDate=row.get("pubdate"),
+                    seeders=row.get("seeders"),
+                    leechers=row.get("leechers"),
+                    quality={
                         "quality": {
-                            "id": 1,
-                            "name": str(r.get("quality", "HDTV")),
-                            "source": "unknown",
-                            "resolution": 0
-                        },
-                        "revision": {
-                            "version": 1,
-                            "real": is_real,
-                            "isRepack": is_repack
+                            "id": row.get("quality") or 0,
+                            "name": str(row.get("quality") or "Unknown"),
                         }
                     },
-                    "age": age_days,
-                    "size": r.get("size", 0),
-                    "seeders": r.get("seeders", 0),
-                    "leechers": r.get("leechers", 0),
-                    "publishDate": pub_date,
-                    "downloadUrl": r.get("url"),
-                    "infoUrl": r.get("url"),
-                    "protocol": "torrent",
-                    "languages": [{"id": 1, "name": "English"}],
-                    "seasonNumber": r.get("season"),
-                    "episodeNumbers": r.get("episodes", []),
-                    "mappedEpisodeInfo": [{"id": episodeId, "seasonNumber": r.get("season"), "episodeNumber": ep, "title": release_str} for ep in r.get("episodes", [])],
-                    "approved": True,
-                    "downloadAllowed": True
-                }
+                )
+        if output:
+            break
+    return list(output.values())
 
-            formatted_results = [map_release(i, r) for i, r in enumerate(results)]
-            await search_cache.set(f"search_{episodeId}", formatted_results)
-            return formatted_results
-        
-        return []
-    except Exception as e:
-        logger.exception(f"Interactive search exception: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-@router.get("/api/v3/queue")
-async def get_queue(page: int = Query(1), pageSize: int = Query(20), api_key: str = Depends(get_medusa_key)):
-    try:
-        # Fetch active queue from Medusa
-        res = await async_client.get("/api/v2/queue", headers=medusa_headers(api_key))
-        
-        if res.status_code != 200:
-            return {"page": 1, "pageSize": pageSize, "totalRecords": 0, "records": []}
-            
-        data = res.json()
-        
-        records = []
-        for item in data.get("queue", []):
-            series_id = int(item.get("tvdbid") or extract_id_from_str(item.get("showSlug", "0")) or 0)
-            
-            # Create comprehensive QueueResource compliant with schema
-            record = {
-                "id": int(item.get("id", 1)),
-                "seriesId": series_id,
-                "episodeId": 1, # Placeholder if epID not available
-                "seasonNumber": item.get("season"),
-                "series": {
-                    "id": series_id,
-                    "title": item.get("showName", "Unknown"),
-                    "status": "continuing",
-                    "images": build_sonarr_images(series_id, api_key),
-                    "year": 2026,
-                    "path": "/dev/null"
-                },
-                "episode": {
-                    "id": 1,
-                    "seriesId": series_id,
-                    "seasonNumber": item.get("season", 0),
-                    "episodeNumber": item.get("episode", 0),
-                    "title": item.get("epName", "Unknown Episode"),
-                    "hasFile": False,
-                    "monitored": True,
-                    "episodeFile": None,
-                    "series": {
-                        "id": series_id,
-                        "title": item.get("showName", "Unknown"),
-                        "status": "continuing",
-                        "images": build_sonarr_images(series_id, api_key)
-                    },
-                    "images": build_sonarr_images(series_id, api_key)
-                },
-                "languages": [{"id": 1, "name": "English"}],
-                "quality": {
-                    "quality": {"id": 1, "name": "Unknown", "source": "unknown", "resolution": 0},
-                    "revision": {"version": 1, "real": 0, "isRepack": False}
-                },
-                "customFormats": [],
-                "customFormatScore": 1,
-                "qualityCutoffNotMet": True,
-                "date": "2026-07-17T00:00:00Z",
-                "size": item.get("size", 0),
-                "title": item.get("epName", "Unknown"),
-                "status": "downloading",
-                "trackedDownloadStatus": "ok",
-                "trackedDownloadState": "downloading",
-                "episodeHasFile": False
-            }
-            records.append(record)
-            
-        return {
-            "page": page,
-            "pageSize": pageSize,
-            "totalRecords": len(records),
-            "records": records
-        }
-    except Exception as e:
-        logger.error(f"Queue exception: {str(e)}")
-        return {"page": 1, "pageSize": pageSize, "totalRecords": 0, "records": []}
+class Grab(BaseModel):
+    guid: str
+    indexerId: int | None = None
 
-@router.get("/api/v3/queue/status")
-async def get_queue_status(api_key: str = Depends(get_medusa_key)):
-    # Medusa doesn't have a direct 'queue/status' endpoint, returning placeholder 
-    # to avoid 404/errors in the client while strictly matching the required schema
-    return {
-        "id": 1,
-        "totalCount": 0,
-        "count": 0,
-        "unknownCount": 0,
-        "errors": False,
-        "warnings": False,
-        "unknownErrors": False,
-        "unknownWarnings": False
-    }
+
+@router.post("/api/v3/release")
+async def grab(body: Grab, key: str = auth):
+    rows = records(key, "release", stable(body.guid))
+    if not rows or rows[0]["guid"] != body.guid:
+        raise HTTPException(404, "Unknown release")
+    ref = rows[0]
+    if body.indexerId is not None and body.indexerId != stable(ref["provider"]):
+        raise HTTPException(409, "Provider mismatch")
+    res = await request(
+        key,
+        "GET",
+        "/home/pickManualSearch",
+        params={"provider": ref["provider"], "identifier": ref["identifier"]},
+    )
+    data = decode(res)
+    if not isinstance(data, dict) or data.get("result") != "success":
+        raise HTTPException(502, "Medusa did not confirm the download")
+    return body

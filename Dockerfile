@@ -29,11 +29,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
 # Run as a non-privileged user for enhanced security
-RUN adduser -D appuser
+RUN adduser -D appuser && mkdir -p /data && chown appuser /data
+ENV STATE_DB=/data/state.sqlite3
 USER appuser
 
 # Standardized to 8888
 EXPOSE 8888
 
 # Update the Uvicorn path to point to the package
-CMD ["uvicorn", "gorgontarget.main:app", "--host", "0.0.0.0", "--port", "8888", "--workers", "1"]
+CMD ["uvicorn", "gorgontarget.main:app", "--host", "0.0.0.0", "--port", "8888", "--workers", "1", "--no-access-log"]

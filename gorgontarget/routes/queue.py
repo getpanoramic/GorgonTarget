@@ -1,20 +1,160 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from ..utils import get_medusa_key, medusa_headers, async_client, logger
+"""Optional qBittorrent adapter, restricted to an explicitly configured TV category."""
 
-router = APIRouter()
+import re
+from contextlib import asynccontextmanager
 
-@router.delete("/api/v3/queue/{id}")
-async def delete_queue_item(id: int, api_key: str = Depends(get_medusa_key), block: bool = Query(False)):
-    """
-    Remove an item from the queue.
-    """
-    logger.debug(f"Request to delete queue item {id} (block: {block})")
-    
-    # Based on analysis, DELETE /api/v2/queue/{id} is the endpoint
-    res = await async_client.delete(f"/api/v2/queue/{id}", headers=medusa_headers(api_key))
-    
-    if res.status_code == 200:
-        return {"status": "success"}
-    else:
-        logger.error(f"Failed to delete queue item {id}: {res.status_code} {res.text}")
-        raise HTTPException(status_code=500, detail="Failed to delete queue item")
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+
+from ..backend import api, config, one, series_id, stable
+from ..settings import settings
+from ..utils import get_medusa_key
+from .episodes import episode_id
+
+router = APIRouter(prefix="/api/v3")
+auth = Depends(get_medusa_key)
+
+
+@asynccontextmanager
+async def session(key):
+    if not settings.qbit_url or not settings.qbit_category:
+        raise HTTPException(501, "Configure QBIT_URL and a dedicated QBIT_CATEGORY")
+    await config(key)
+    try:
+        async with httpx.AsyncClient(
+            base_url=settings.qbit_url.rstrip("/") + "/api/v2/", timeout=settings.timeout
+        ) as client:
+            if settings.qbit_username:
+                r = await client.post(
+                    "auth/login",
+                    data={"username": settings.qbit_username, "password": settings.qbit_password},
+                )
+                if r.raise_for_status().text.strip() != "Ok.":
+                    raise HTTPException(502, "Download client authentication failed")
+            yield client
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise HTTPException(502, "Download client unavailable or malformed response")
+
+
+async def snapshot(client):
+    res = await client.get(
+        "torrents/info",
+        params={"category": settings.qbit_category, "sort": "added_on", "reverse": "true"},
+    )
+    rows = []
+    for torrent in res.raise_for_status().json():
+        if torrent.get("category") != settings.qbit_category:
+            continue
+        digest = torrent["hash"].lower()
+        if not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", digest):
+            raise HTTPException(502, "Invalid download ID")
+        state = torrent["state"]
+        error = state in ("error", "missingFiles", "unknown")
+        left = torrent["amount_left"]
+        status = (
+            "failed"
+            if error
+            else "completed"
+            if not left
+            else "paused"
+            if state in ("pausedDL", "stoppedDL")
+            else "downloading"
+        )
+        rows.append(
+            dict(
+                id=stable(digest),
+                downloadId=digest,
+                title=torrent["name"],
+                size=torrent["size"],
+                sizeleft=left,
+                status=status,
+                trackedDownloadStatus="error" if error else "ok",
+                protocol="torrent",
+                downloadClient="qBittorrent",
+            )
+        )
+    return rows
+
+
+@router.get("/queue")
+async def queue(
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1),
+    seriesIds: list[int] | None = Query(None),
+    status: str | None = None,
+    protocol: str | None = None,
+    includeUnknownSeriesItems: bool = True,
+    sortKey: str | None = None,
+    sortDirection: str = "ascending",
+    key: str = auth,
+):
+    async with session(key) as client:
+        rows = await snapshot(client)
+    if status:
+        rows = [r for r in rows if r["status"] == status.lower()]
+    if protocol:
+        rows = [r for r in rows if r["protocol"] == protocol.lower()]
+    if rows:
+        history = await api(key, "GET", "history", params={"compact": "true", "limit": 500})
+        hashes = {r["downloadId"]: r for r in rows}
+        for group in history:
+            for event in group.get("rows", []):
+                row = hashes.get((event.get("infoHash") or "").lower())
+                if row and event.get("showSlug"):
+                    sid = series_id(event["showSlug"])
+                    row.update(
+                        seriesId=sid,
+                        episodeId=episode_id(sid, event["season"], event["episode"]),
+                        seasonNumber=event["season"],
+                    )
+    if seriesIds:
+        rows = [r for r in rows if r.get("seriesId") in seriesIds]
+    if not includeUnknownSeriesItems:
+        rows = [r for r in rows if r.get("seriesId")]
+    if sortKey in ("title", "size", "sizeleft", "status"):
+        rows.sort(key=lambda r: r[sortKey], reverse=sortDirection.lower() == "descending")
+    return dict(
+        page=page,
+        pageSize=pageSize,
+        totalRecords=len(rows),
+        records=rows[(page - 1) * pageSize : page * pageSize],
+    )
+
+
+@router.get("/queue/status")
+async def queue_status(key: str = auth):
+    async with session(key) as client:
+        rows = await snapshot(client)
+    return dict(
+        totalCount=len(rows),
+        count=len(rows),
+        errors=any(r["status"] == "failed" for r in rows),
+        warnings=False,
+    )
+
+
+@router.delete("/queue/{id}", status_code=204)
+async def delete_queue_item(
+    id: int,
+    block: bool = False,
+    blocklist: bool = False,
+    removeFromClient: bool = True,
+    changeCategory: bool = False,
+    skipRedownload: bool = False,
+    key: str = auth,
+):
+    if block or blocklist or changeCategory or skipRedownload or not removeFromClient:
+        raise HTTPException(501, "Only removal from the client without deleting files is supported")
+    async with session(key) as client:
+        rows = [r for r in await snapshot(client) if r["id"] == id]
+        if len(rows) > 1:
+            raise HTTPException(409, "Ambiguous queue ID")
+        row = one(rows, id)
+        (
+            await client.post(
+                "torrents/delete", data={"hashes": row["downloadId"], "deleteFiles": "false"}
+            )
+        ).raise_for_status()
+        if any(r["id"] == id for r in await snapshot(client)):
+            raise HTTPException(502, "Removal not confirmed")
+    return Response(status_code=204)
