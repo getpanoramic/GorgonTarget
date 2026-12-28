@@ -11,6 +11,8 @@ from gorgontarget import backend
 from gorgontarget.routes import episodes, queue
 from gorgontarget.settings import settings
 
+_STATS = {}
+
 
 @pytest.fixture
 async def proxy(async_app_client, monkeypatch):
@@ -68,6 +70,16 @@ async def proxy(async_app_client, monkeypatch):
                 200,
                 json=[show] if r.url.params["page"] == "1" else [],
                 headers={"X-Pagination-Total": "2"},
+            )
+        if path == "stats/show":
+            override = _STATS.get("response")
+            if isinstance(override, BaseException):
+                raise override
+            if override is not None:
+                return override
+            return httpx.Response(
+                200,
+                json={"stats": [{"indexerId": 1, "seriesId": 42, "epDownloaded": 3, "epTotal": 4}]},
             )
         if path == "series/tvdb42":
             if r.method == "DELETE":
@@ -133,7 +145,8 @@ async def test_series_and_artwork(proxy, caplog):
     c, log = proxy
     first = await c.get("series")
     assert first.json()[0]["qualityProfileId"] == 1
-    assert len(log) == 3
+    assert len(log) == 4
+    assert sum(method == "GET" and path == "stats/show" for method, path, _, _ in log) == 1
     c.base_url = "http://second/api/v3/"
     second = await c.get("series")
     assert "http://second/" in second.text and "http://proxy/" not in second.text
@@ -506,7 +519,39 @@ async def test_reject_relative_roots(proxy, path):
 async def test_compact_collections_and_detail(proxy):
     c, log = proxy
     response = await c.get("series")
-    assert "statistics" not in response.json()[0]
+    row = response.json()[0]
+    stats = row["statistics"]
+    assert stats is not None
+    for key in (
+        "seasonCount",
+        "episodeFileCount",
+        "episodeCount",
+        "totalEpisodeCount",
+        "sizeOnDisk",
+        "releaseGroups",
+        "percentOfEpisodes",
+    ):
+        assert stats[key] is not None
+    assert stats["episodeFileCount"] == 3
+    assert stats["episodeCount"] == stats["totalEpisodeCount"] == 4
+    assert stats["percentOfEpisodes"] == 75
+    assert row["seriesType"] == "standard" and row["ended"] is False
+    for key in (
+        "network",
+        "overview",
+        "runtime",
+        "tags",
+        "genres",
+        "alternateTitles",
+        "cleanTitle",
+        "titleSlug",
+        "images",
+    ):
+        assert row[key] is not None
+    images = row["images"]
+    if isinstance(images, dict):
+        images = [images]
+    assert images and all(i["remoteUrl"] == i["url"] for i in images)
     await c.get("series/42")
     await c.get("episode?seriesId=42")
     for _, path, _, params in log:
@@ -514,6 +559,97 @@ async def test_compact_collections_and_detail(proxy):
             assert params["detailed"] == "false"
         if path == "series/tvdb42":
             assert params["detailed"] == "true"
+
+
+@pytest.mark.parametrize(
+    "status,expected,ended",
+    [("Returning Series", "continuing", False), ("Canceled", "ended", True)],
+)
+async def test_status_normalization(proxy, status, expected, ended):
+    c, _ = proxy
+    show = {
+        "id": {"tvdb": 42, "slug": "tvdb42"},
+        "title": "Test",
+        "status": status,
+        "config": {
+            "rootDir": "/tv",
+            "location": "/tv/Test",
+            "paused": False,
+            "qualities": {"allowed": [4], "preferred": []},
+        },
+    }
+    with patch("gorgontarget.routes.series.MedusaClient.get_all_series", return_value=[show]):
+        row = (await c.get("series")).json()[0]
+    assert row["status"] == expected and row["ended"] is ended
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        httpx.Response(404),
+        httpx.Response(200, json={"stats": []}),
+        httpx.Response(200, text="not-json"),
+        httpx.Response(
+            200,
+            json={
+                "stats": [
+                    {"indexerId": 2, "seriesId": 42, "epDownloaded": 3, "epTotal": 4},
+                    {"indexerId": 1, "seriesId": 99, "epDownloaded": 3, "epTotal": 4},
+                ]
+            },
+        ),
+        httpx.TimeoutException("timeout"),
+    ],
+    ids=["404", "absent", "malformed", "wrong-indexer", "timeout"],
+)
+async def test_stats_fallback(proxy, monkeypatch, override):
+    c, _ = proxy
+    monkeypatch.setitem(_STATS, "response", override)
+    response = await c.get("series")
+    assert response.status_code == 200
+    stats = response.json()[0]["statistics"]
+    assert stats["seasonCount"] == stats["episodeFileCount"] == 0
+    assert stats["episodeCount"] == stats["totalEpisodeCount"] == 0
+    assert stats["sizeOnDisk"] == stats["percentOfEpisodes"] == 0
+    assert not stats["releaseGroups"]
+
+
+async def test_stats_join_by_slug_for_all_indexers(proxy, monkeypatch):
+    c, _ = proxy
+    indexers = [(1, "tvdb"), (3, "tvmaze"), (4, "tmdb"), (10, "imdb")]
+    shows = [
+        {
+            "id": {"slug": f"{provider}42", provider: 42},
+            "title": provider,
+            "config": {
+                "rootDir": "/tv",
+                "location": f"/tv/{provider}",
+                "paused": False,
+                "qualities": {"allowed": [4], "preferred": []},
+            },
+        }
+        for _, provider in indexers
+    ]
+    rows = [
+        {
+            "indexerId": indexer if indexer == 1 else str(indexer),
+            "seriesId": 42 if indexer == 1 else "42",
+            "epDownloaded": indexer,
+            "epTotal": indexer + 10,
+            "seriesSize": indexer * 1000,
+        }
+        for indexer, _ in indexers
+    ]
+    monkeypatch.setitem(_STATS, "response", httpx.Response(200, json={"stats": rows}))
+    with patch("gorgontarget.routes.series.MedusaClient.get_all_series", return_value=shows):
+        series = (await c.get("series")).json()
+    assert len(series) == 4
+    by_title = {row["title"]: row["statistics"] for row in series}
+    for indexer, provider in indexers:
+        stats = by_title[provider]
+        assert stats["episodeFileCount"] == indexer
+        assert stats["episodeCount"] == stats["totalEpisodeCount"] == indexer + 10
+        assert stats["sizeOnDisk"] == indexer * 1000
 
 
 async def test_discovered_profiles(proxy):

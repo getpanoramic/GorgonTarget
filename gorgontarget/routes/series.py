@@ -1,5 +1,6 @@
 import asyncio
 import ntpath
+import re
 
 from fastapi import (
     APIRouter,
@@ -22,13 +23,134 @@ router = APIRouter()
 auth = Depends(get_medusa_key)
 
 
+INDEXERS = {1: "tvdb", 3: "tvmaze", 4: "tmdb", 10: "imdb"}
+STATUSES = {"continuing", "ended", "upcoming", "deleted"}
+STATUS_ALIASES = {
+    "returning series": "continuing",
+    "returning": "continuing",
+    "canceled": "ended",
+    "cancelled": "ended",
+}
+
+
+def _int(value):
+    """Non-negative integer from numeric JSON fields, including numeric strings."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value >= 0 else None
+    if isinstance(value, str):
+        match = re.match(r"\s*(\d+)", value)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _first(obj, show, name, default):
+    for source in (obj, show):
+        value = source.get(name)
+        if value is not None and value != "":
+            return value
+    return default
+
+
+def _stats_index(payload):
+    """Index stats by Medusa slug ('tmdb42'), matching indexerId+seriesId exactly."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("stats"), list):
+        return {}
+    result = {}
+    for row in payload["stats"]:
+        if not isinstance(row, dict):
+            continue
+        indexer = INDEXERS.get(_int(row.get("indexerId")))
+        series = _int(row.get("seriesId"))
+        if not indexer or not series:
+            continue
+        total = _int(row.get("epTotal")) or 0
+        downloaded = min(_int(row.get("epDownloaded")) or 0, total)
+        result[f"{indexer}{series}"] = (downloaded, total, _int(row.get("seriesSize")))
+    return result
+
+
+async def _fetch_stats(key):
+    try:
+        return _stats_index(await asyncio.wait_for(api(key, "GET", "stats/show"), 4))
+    except (HTTPException, asyncio.TimeoutError):
+        return {}
+
+
+def _normalize_series(obj, show):
+    raw = str(_first(obj, show, "status", "")).strip().lower()
+    status = STATUS_ALIASES.get(raw, raw)
+    obj["status"] = status if status in STATUSES else "continuing"
+    obj["ended"] = obj["status"] == "ended"
+    obj["seriesType"] = str(_first(obj, show, "seriesType", "standard")).lower() or "standard"
+
+    title = str(_first(obj, show, "title", ""))
+    obj["title"] = title
+    obj["network"] = str(_first(obj, show, "network", "Unknown"))
+    obj["overview"] = str(_first(obj, show, "overview", ""))
+    obj["runtime"] = _int(_first(obj, show, "runtime", 0)) or 0
+
+    for name in ("tags", "genres", "alternateTitles"):
+        value = obj.get(name)
+        if not isinstance(value, list):
+            value = show.get(name)
+        obj[name] = value if isinstance(value, list) else []
+
+    clean = re.sub(r"[^a-z0-9]+", "", title.lower())
+    tvdb = _int(obj.get("tvdbId")) or 0
+    obj["cleanTitle"] = str(
+        _first(obj, show, "cleanTitle", "") or clean or (f"series{tvdb}" if tvdb else "series")
+    )
+    obj["titleSlug"] = str(
+        _first(obj, show, "titleSlug", "")
+        or re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+        or "series"
+    )
+
+    images = []
+    for image in obj.get("images") if isinstance(obj.get("images"), list) else []:
+        if not isinstance(image, dict):
+            continue
+        url = image.get("url") or image.get("remoteUrl")
+        if not isinstance(url, str) or not url:
+            continue
+        remote = image.get("remoteUrl")
+        if not isinstance(remote, str) or not remote:
+            remote = url
+        images.append(dict(image, url=url, remoteUrl=remote))
+    obj["images"] = images
+    return obj
+
+
+def _compact_statistics(obj, downloaded=0, total=0, size=None):
+    existing = obj.get("statistics") if isinstance(obj.get("statistics"), dict) else {}
+    seasons = obj.get("seasons")
+    season_count = _int(existing.get("seasonCount"))
+    if season_count is None:
+        season_count = len(seasons) if isinstance(seasons, list) else 0
+    size_on_disk = size if size is not None else (_int(existing.get("sizeOnDisk")) or 0)
+    release_groups = existing.get("releaseGroups")
+    return {
+        "seasonCount": season_count,
+        "episodeFileCount": downloaded,
+        "episodeCount": total,
+        "totalEpisodeCount": total,
+        "sizeOnDisk": size_on_disk,
+        "releaseGroups": release_groups if isinstance(release_groups, list) else [],
+        "percentOfEpisodes": downloaded * 100.0 / total if total else 0.0,
+    }
+
+
 def translate(show, available):
     sid = series_id(slug_of(show))
     obj = MedusaTranslator.to_sonarr_series(show)
     if "seasonCount" not in show:
         obj.pop("statistics", None)
-    cfg = show.get("config", {})
+    cfg = show.get("config") if isinstance(show.get("config"), dict) else {}
     q = cfg.get("qualities", {})
+    externals = show.get("externals") if isinstance(show.get("externals"), dict) else {}
 
     def matches(p):
         return all(
@@ -38,15 +160,14 @@ def translate(show, available):
 
     obj.update(
         id=sid,
-        tvdbId=show.get("externals", {}).get("tvdb")
-        or (sid if slug_of(show).startswith("tvdb") else 0),
+        tvdbId=externals.get("tvdb") or (sid if slug_of(show).startswith("tvdb") else 0),
         qualityProfileId=next((p["id"] for p in available if matches(p)), 0),
         rootFolderPath=cfg.get("rootDir") or ntpath.dirname(obj["path"] or ""),
         seasonFolder=cfg.get("seasonFolders", False),
         images=build_sonarr_images(sid),
         remotePoster=f"/mediacover/{sid}/poster-500.jpg",
     )
-    return obj
+    return _normalize_series(obj, show)
 
 
 @router.get("/api/v3/mediacover/{series_id}/{asset_file}")
@@ -62,7 +183,14 @@ async def get_media_cover(series_id: int, asset_file: str, key: str = auth):
 async def core_all_series(api_key):
     shows = await MedusaClient(api_key).get_all_series()
     available = profiles(api_key, await config(api_key), shows)
-    return [translate(s, available) for s in shows]
+    stats = await _fetch_stats(api_key)
+    rows = []
+    for show in shows:
+        row = translate(show, available)
+        downloaded, total, size = stats.get(slug_of(show).lower(), (0, 0, None))
+        row["statistics"] = _compact_statistics(row, downloaded, total, size)
+        rows.append(row)
+    return rows
 
 
 @router.get("/api/series/")
