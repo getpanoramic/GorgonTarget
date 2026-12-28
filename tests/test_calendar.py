@@ -4,13 +4,22 @@ from gorgontarget.main import app
 from gorgontarget.utils import get_async_client
 
 @pytest.mark.asyncio
-async def test_get_calendar(async_app_client):
+@pytest.mark.parametrize(
+    "local_air_time, expected_air_date_utc, expected_air_date",
+    [
+        ("2026-07-27T20:00:00Z", "2026-07-27T20:00:00Z", "2026-07-27"),
+        ("2026-07-27T20:00:00+00:00", "2026-07-27T20:00:00Z", "2026-07-27"),
+        ("2026-07-27T20:00:00.500-05:00", "2026-07-28T01:00:00Z", "2026-07-27"),
+    ],
+    ids=["utc_z", "utc_plus_zero", "offset_fractional_crosses_midnight"],
+)
+async def test_get_calendar(async_app_client, local_air_time, expected_air_date_utc, expected_air_date):
     # Setup mock data
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "today": [{
-            "localAirTime": "2026-07-27T20:00:00Z",
+            "localAirTime": local_air_time,
             "tvdbid": 12345,
             "showSlug": "show-slug",
             "season": 1,
@@ -41,6 +50,8 @@ async def test_get_calendar(async_app_client):
         assert data[0]["title"] == "Test Episode"
         assert data[0]["series"]["title"] == "Test Show"
         assert data[0]["seriesId"] == 12345
+        assert data[0]["airDateUtc"] == expected_air_date_utc
+        assert data[0]["airDate"] == expected_air_date
     finally:
         # Clean up override
         app.dependency_overrides.clear()

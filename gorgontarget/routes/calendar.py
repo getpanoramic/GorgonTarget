@@ -127,7 +127,7 @@ async def get_calendar(
                 "episodeNumber": item.get("episode", 0),
                 "title": item.get("epName", "Unknown Episode"),
                 "airDate": airdate_str.split("T")[0] if airdate_str else None,
-                "airDateUtc": airdate_dt.astimezone(timezone.utc).isoformat(),
+                "airDateUtc": airdate_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "hasFile": False,
                 "monitored": not item.get("paused", False),
                 "series": {
