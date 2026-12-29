@@ -1,4 +1,5 @@
 import copy
+from datetime import UTC
 
 import pytest
 from fastapi import HTTPException
@@ -237,3 +238,57 @@ async def test_queue_sizeleft_only_downloading_torrent(monkeypatch, async_app_cl
     assert isinstance(items, list)
     assert len(items) == 1
     assert items[0]["protocol"] == "torrent"
+
+
+async def test_medusa_queue_snapshot(monkeypatch, async_app_client):
+    from datetime import datetime
+
+    from gorgontarget.routes import medusa_queue
+
+    first = _entry(
+        1, statusName="Snatched", actionDate=20261229112455, clientStatus={"status": []}
+    )
+    history = [
+        first,
+        _entry(
+            2,
+            statusName="Snatched",
+            actionDate=20261229102455,
+            clientStatus={"status": []},
+        ),
+        _entry(
+            3,
+            statusName="Downloaded",
+            actionDate=20261229112455,
+            clientStatus={"status": []},
+        ),
+        _entry(
+            4,
+            statusName="Snatched",
+            actionDate=20261229112455,
+            clientStatus={"status": [2, 1024]},
+        ),
+    ]
+    _setup(monkeypatch, history)
+    monkeypatch.setattr(
+        medusa_queue,
+        "snapshot_time",
+        lambda conf: (5, datetime(2026, 12, 29, 11, 26, tzinfo=UTC)),
+    )
+
+    res = await async_app_client.get("/api/v3/queue", headers=HEADERS)
+    records = res.json()["records"]
+    assert len(records) == 1 and records[0]["status"] == "queued"
+    item_id = records[0]["id"]
+    assert (await async_app_client.get("/api/v3/queue/status", headers=HEADERS)).json()[
+        "totalCount"
+    ] == 1
+
+    first["clientStatus"]["status"] = [2]
+    res = await async_app_client.get("/api/v3/queue", headers=HEADERS)
+    records = res.json()["records"]
+    assert (
+        len(records) == 1
+        and records[0]["id"] == item_id
+        and records[0]["status"] == "downloading"
+    )

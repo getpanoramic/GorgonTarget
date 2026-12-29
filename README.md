@@ -52,7 +52,7 @@ Replace the example Medusa hostname with one reachable from the container. A sin
 
 ## Medusa download queue
 
-With Medusa's Download Handler enabled, GET /api/v3/queue, /api/v3/queue/details and /api/v3/queue/status use the latest 500 flat history events. Each active episode counts once per download. Paused, downloading and extracting items appear until a terminal state is recorded. Entries without an actionable client status are excluded.
+With Medusa's Download Handler enabled, GET /api/v3/queue, /api/v3/queue/details and /api/v3/queue/status use the latest 500 flat history events. Each active episode counts once per download. Paused, downloading and extracting items appear until a terminal state is recorded. A recent Snatched event with an empty or zero status appears as queued for two handler intervals (minimum 10 minutes, maximum 60). This grace period assumes Medusa stores its history in UTC. Other entries without an actionable client status are excluded.
 
 The queue reflects the last handler update. Older transfers outside the window can be missing. Remaining bytes and ETA are unavailable. Reads never force a refresh or change the client. If the handler is disabled or absent, these routes return HTTP 501. Removing, grabbing or retrying downloads through this source is unsupported.
 
