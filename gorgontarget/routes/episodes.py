@@ -1,7 +1,9 @@
 import asyncio
 import json
 import re
+import time
 from collections import defaultdict
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -9,6 +11,7 @@ from pydantic import BaseModel, Field, PositiveInt
 
 from ..backend import (
     api,
+    config,
     database,
     decode,
     records,
@@ -59,9 +62,14 @@ def file_info(sid, ep):
         seasonNumber=ep["season"],
         path=path,
         relativePath=file.get("name") or path.split("/")[-1],
-        size=int(size) if str(size).isdigit() else MedusaTranslator.parse_size_to_bytes(size),
+        size=int(size)
+        if str(size).isdigit()
+        else MedusaTranslator.parse_size_to_bytes(size),
         quality={
-            "quality": {"id": ep.get("quality") or 0, "name": str(ep.get("quality") or "Unknown")},
+            "quality": {
+                "id": ep.get("quality") or 0,
+                "name": str(ep.get("quality") or "Unknown"),
+            },
             "revision": {"version": 1, "real": 0, "isRepack": False},
         },
         customFormats=[],
@@ -110,9 +118,12 @@ async def load(key, sid, client):
                 if kind != "ep":
                     continue
                 previous = db.execute(
-                    "SELECT data FROM records WHERE scope=? AND kind=? AND id=?", (owner, kind, i)
+                    "SELECT data FROM records WHERE scope=? AND kind=? AND id=?",
+                    (owner, kind, i),
                 ).fetchone()
-                if unique.setdefault(i, ref) != ref or (previous and previous[0] != ref):
+                if unique.setdefault(i, ref) != ref or (
+                    previous and previous[0] != ref
+                ):
                     raise HTTPException(409, "Ambiguous episode identifier")
             db.executemany("INSERT OR REPLACE INTO records VALUES (?,?,?,?)", entries)
     return episodes
@@ -129,7 +140,11 @@ async def find(key, ids, kind="ep"):
         async def fetch(i):
             sid, slug = refs[i][0]
             raw = await api(key, "GET", f"series/{slug_for(key, sid)}/episodes/{slug}")
-            ref = identity(sid, raw) if kind == "ep" else (file_info(sid, raw) or {}).get("id")
+            ref = (
+                identity(sid, raw)
+                if kind == "ep"
+                else (file_info(sid, raw) or {}).get("id")
+            )
             if ref != i:
                 raise HTTPException(404, "Stale episode or file")
             result[i] = (sid, raw)
@@ -182,7 +197,12 @@ async def get_episodes(
     result = []
     shows = {}
     for s, e in rows:
-        if sid and s != sid or seasonNumber is not None and seasonNumber != e.get("season"):
+        if (
+            sid
+            and s != sid
+            or seasonNumber is not None
+            and seasonNumber != e.get("season")
+        ):
             continue
         row = render(s, e, includeEpisodeFile)
         if episodeFileId and row["episodeFileId"] != episodeFileId:
@@ -194,7 +214,8 @@ async def get_episodes(
                 from .series import translate
 
                 shows[s] = translate(
-                    await MedusaClient(key).get_series_by_id(s), profiles(key, await config(key))
+                    await MedusaClient(key).get_series_by_id(s),
+                    profiles(key, await config(key)),
                 )
             row["series"] = shows[s]
         else:
@@ -222,12 +243,16 @@ async def monitor(body: Monitor, key: str = auth):
         if render(sid, ep)["monitored"] == body.monitored:
             continue
         if state not in {"wanted", "skipped", "ignored"} or file_info(sid, ep):
-            raise HTTPException(409, f"Cannot change {state} episode {i} without losing state")
+            raise HTTPException(
+                409, f"Cannot change {state} episode {i} without losing state"
+            )
         patches[sid][code(ep)] = {"status": 3 if body.monitored else 5}
     failures = {}
     for sid, patch in patches.items():
         try:
-            statuses = await api(key, "PATCH", f"series/{slug_for(key, sid)}/episodes", json=patch)
+            statuses = await api(
+                key, "PATCH", f"series/{slug_for(key, sid)}/episodes", json=patch
+            )
             for slug in patch:
                 status = (statuses or {}).get(slug, {}).get("status", 502)
                 if status != 200:
@@ -240,7 +265,9 @@ async def monitor(body: Monitor, key: str = auth):
         slug = code(ep)
         if slug in patches[sid] and (sid, slug) not in failures:
             try:
-                ep = await api(key, "GET", f"series/{slug_for(key, sid)}/episodes/{slug}")
+                ep = await api(
+                    key, "GET", f"series/{slug_for(key, sid)}/episodes/{slug}"
+                )
                 if render(sid, ep)["monitored"] != body.monitored:
                     failures[sid, slug] = 502
             except HTTPException as e:
@@ -259,7 +286,9 @@ async def monitor(body: Monitor, key: str = auth):
 async def edit_episode(id: PositiveInt, body: Toggle, key: str = auth):
     rows = await monitor(Monitor(episodeIds=[id], monitored=body.monitored), key)
     if isinstance(rows, JSONResponse):
-        raise HTTPException(json.loads(rows.body)[0]["statusCode"], "Episode change failed")
+        raise HTTPException(
+            json.loads(rows.body)[0]["statusCode"], "Episode change failed"
+        )
     return rows[0]
 
 
@@ -300,6 +329,242 @@ async def get_file(id: int, key: str = auth):
     return file_info(*(await find(key, [id], "file"))[id])
 
 
+def _field(obj, name, default=None):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _words(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple, set)):
+        return [
+            str(item).strip()
+            for item in value
+            if item is not None and str(item).strip()
+        ]
+    return []
+
+
+def _preferred_words(value):
+    result = []
+    if isinstance(value, dict):
+        raw_items = list(value.keys())
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    elif isinstance(value, str):
+        raw_items = [value]
+    else:
+        raw_items = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            word = item.get("key")
+            if word is None:
+                candidate = item.get("value")
+                word = candidate if isinstance(candidate, str) else None
+        else:
+            word = item
+        text = str(word).strip() if word is not None else ""
+        if text:
+            result.append({"key": text, "value": 1})
+    return result
+
+
+@router.get("/api/v3/release/profile")
+@router.get("/api/v3/releaseprofile")
+async def release_profile(key: str = auth):
+    settings = await config(key)
+    search = _field(settings, "search") or {}
+    filters = _field(search, "filters") or {}
+    required = _words(_field(filters, "required"))
+    ignored = _words(_field(filters, "ignored"))
+    preferred = _preferred_words(_field(filters, "preferred"))
+    if not required and not ignored and not preferred:
+        return []
+    return [
+        {
+            "id": 1,
+            "name": "Medusa",
+            "enabled": True,
+            "required": required,
+            "ignored": ignored,
+            "preferred": preferred,
+            "includePreferredWhenRenaming": False,
+            "indexerId": 0,
+            "tags": [],
+        }
+    ]
+
+
+def _to_int(value, default=0):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _episode_numbers(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raw_items = [value]
+    result = []
+    for item in raw_items:
+        if item is None or isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            result.append(item)
+            continue
+        text = str(item).strip()
+        if text.isdigit():
+            result.append(int(text))
+    return result
+
+
+def _protocol(provider, row):
+    raw = None
+    if isinstance(provider, str):
+        raw = provider
+    else:
+        raw = (
+            _field(provider, "protocol")
+            or _field(provider, "providerType")
+            or _field(provider, "type")
+        )
+    if not raw:
+        raw = (
+            _field(row, "protocol")
+            or _field(row, "providerType")
+            or _field(row, "type")
+        )
+    value = str(raw or "").strip().lower()
+    if value in ("nzb", "usenet"):
+        return "usenet"
+    if value in ("torrent", "torrents"):
+        return "torrent"
+    return "unknown"
+
+
+def _format_utc(dt):
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _publish_date(value):
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return _format_utc(datetime.fromtimestamp(float(value), tz=timezone.utc))
+        except (ValueError, OSError, OverflowError):
+            return None
+    if isinstance(value, datetime):
+        return _format_utc(value)
+    if isinstance(value, date):
+        return _format_utc(datetime(value.year, value.month, value.day))
+    text = str(value).strip()
+    if not text:
+        return None
+    iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        return _format_utc(datetime.fromisoformat(iso_text))
+    except ValueError:
+        pass
+    formats = (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%Y-%m-%dT%H:%M:%S.%f%z",
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%a, %d %b %Y %H:%M:%S GMT",
+    )
+    for fmt in formats:
+        try:
+            return _format_utc(datetime.strptime(text, fmt))
+        except ValueError:
+            continue
+    try:
+        return _format_utc(datetime.fromtimestamp(float(text), tz=timezone.utc))
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def release_metadata(provider, row):
+    row = row or {}
+    episodes_raw = _field(row, "episodes")
+    if episodes_raw is None:
+        episodes_raw = _field(row, "episodeNumbers")
+    episode_numbers = _episode_numbers(episodes_raw)
+    season_pack = bool(_field(row, "seasonPack"))
+    season_raw = _field(row, "seasonNumber")
+    if season_raw is None:
+        season_raw = _field(row, "season")
+    group = _field(row, "releaseGroup")
+    if group is None:
+        group = _field(row, "release_group")
+    if isinstance(group, str):
+        group = group.strip() or None
+    published_raw = (
+        _field(row, "pubdate") or _field(row, "time") or _field(row, "dateAdded")
+    )
+    return {
+        "protocol": _protocol(provider, row),
+        "fullSeason": bool(season_pack and not episode_numbers),
+        "seasonNumber": _to_int(season_raw, 0),
+        "episodeNumbers": episode_numbers,
+        "releaseGroup": group,
+        "rejected": False,
+        "rejections": [],
+        "downloadAllowed": True,
+        "languages": [],
+        "customFormats": [],
+        "customFormatScore": 0,
+        "indexerFlags": [],
+        "publishDate": _publish_date(published_raw),
+    }
+
+
+async def provider_results(key, pid, slug, filters):
+    params = {"showslug": slug}
+    if isinstance(filters, dict):
+        params.update(filters)
+    params["limit"] = 100
+    try:
+        data = await api(
+            key,
+            "GET",
+            f"providers/{pid}/results",
+            params=params,
+        )
+    except HTTPException as exc:
+        if getattr(exc, "status_code", None) == 404:
+            return []
+        raise
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+        if status == 404:
+            return []
+        raise
+    if not isinstance(data, list):
+        raise HTTPException(status_code=502, detail="Invalid provider results payload")
+    return data
+
+
 @router.get("/api/v3/release")
 async def releases(
     episodeId: int | None = None,
@@ -309,6 +574,8 @@ async def releases(
 ):
     if episodeId:
         sid, ep = (await find(key, [episodeId]))[episodeId]
+        if seriesId is not None and sid != seriesId:
+            raise HTTPException(409, "Episode belongs to another series")
         search = {"episodes": [code(ep)]}
         filters = {"season": ep["season"], "episode": ep["episode"]}
     elif seriesId and seasonNumber is not None and seasonNumber >= 0:
@@ -325,14 +592,21 @@ async def releases(
         pid = provider["id"]
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(pid)):
             return []
-        return await api(
-            key,
-            "GET",
-            f"providers/{pid}/results",
-            params={"showslug": slug, **filters, "limit": 100},
-        )
+        return await provider_results(key, pid, slug, filters)
 
-    enabled = [p for p in providers if p.get("enabled", True)]
+    if not isinstance(providers, list):
+        raise HTTPException(502, "Invalid provider list")
+    enabled = []
+    for provider in providers:
+        if not isinstance(provider, dict) or not provider.get("id"):
+            continue
+        config = provider.get("config")
+        if isinstance(config, dict):
+            flag = config.get("enabled", provider.get("enabled", True))
+        else:
+            flag = provider.get("enabled", True)
+        if flag:
+            enabled.append(provider)
     output = {}
     for delay in (0, 0.5, 1, 2, 4):
         if not enabled:
@@ -342,14 +616,37 @@ async def releases(
         for provider, group in zip(enabled, groups):
             pid = provider["id"]
             for row in group:
-                if row.get("showSlug") != slug or row.get("season") != filters["season"]:
+                if not isinstance(row, dict):
                     continue
-                if episodeId and row.get("episodes") and ep["episode"] not in row["episodes"]:
+                if not row.get("identifier") or not row.get("release"):
+                    continue
+                if "episodes" in row and not isinstance(row["episodes"], list):
+                    continue
+                if (
+                    row.get("showSlug") != slug
+                    or row.get("season") != filters["season"]
+                ):
+                    continue
+                if (
+                    episodeId
+                    and row.get("episodes")
+                    and ep["episode"] not in row["episodes"]
+                ):
                     continue
                 ident = row["identifier"]
                 guid = f"{pid}:{ident}"
                 mapped = stable(guid)
-                save(key, "release", dict(id=mapped, guid=guid, provider=pid, identifier=ident))
+                save(
+                    key,
+                    "release",
+                    dict(
+                        id=mapped,
+                        guid=guid,
+                        provider=pid,
+                        identifier=ident,
+                        expires=int(time.time()) + 1800,
+                    ),
+                )
                 output[guid] = dict(
                     id=mapped,
                     guid=guid,
@@ -359,7 +656,10 @@ async def releases(
                     seriesId=sid,
                     episodeIds=[episodeId]
                     if episodeId
-                    else [episode_id(sid, seasonNumber, n) for n in row.get("episodes", [])],
+                    else [
+                        episode_id(sid, seasonNumber, n)
+                        for n in row.get("episodes", [])
+                    ],
                     size=row.get("size"),
                     publishDate=row.get("pubdate"),
                     seeders=row.get("seeders"),
@@ -371,9 +671,20 @@ async def releases(
                         }
                     },
                 )
+                output[guid].update(release_metadata(provider, row))
         if output:
             break
     return list(output.values())
+
+
+async def validate_grab(key, ref):
+    await config(key)
+    if (
+        not ref.get("provider")
+        or not ref.get("identifier")
+        or int(ref.get("expires") or 0) <= time.time()
+    ):
+        raise HTTPException(409, "Refresh release search before grabbing")
 
 
 class Grab(BaseModel):
@@ -387,6 +698,7 @@ async def grab(body: Grab, key: str = auth):
     if not rows or rows[0]["guid"] != body.guid:
         raise HTTPException(404, "Unknown release")
     ref = rows[0]
+    await validate_grab(key, ref)
     if body.indexerId is not None and body.indexerId != stable(ref["provider"]):
         raise HTTPException(409, "Provider mismatch")
     res = await request(

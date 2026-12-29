@@ -86,14 +86,157 @@ async def _failed_rows(api_key: str) -> list[dict]:
     return payload
 
 
+async def filtered_rows(rows, key, series_ids, protocols):
+    import re
+
+    from ..backend import api, series_id, slug_of
+    from ..client import MedusaClient
+
+    def as_list(value):
+        if value is None:
+            return []
+        if isinstance(value, str) or isinstance(value, int):
+            return [value]
+        if not isinstance(value, (list, tuple, set)):
+            raise HTTPException(status_code=422, detail="Invalid filter")
+        return list(value)
+
+    def normalize_protocol(value):
+        if value is None or isinstance(value, bool):
+            return None
+        mapping = {
+            0: "unknown",
+            1: "usenet",
+            2: "torrent",
+            "0": "unknown",
+            "1": "usenet",
+            "2": "torrent",
+            "unknown": "unknown",
+            "usenet": "usenet",
+            "nzb": "usenet",
+            "torrent": "torrent",
+        }
+        key = value.strip().lower() if isinstance(value, str) else value
+        return mapping.get(key)
+
+    def normalize_title(value):
+        return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+    wanted_series = set()
+    for value in as_list(series_ids):
+        try:
+            wanted_series.add(int(value))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid series id")
+
+    wanted_protocols = set()
+    for value in as_list(protocols):
+        normalized = normalize_protocol(value)
+        if normalized is None:
+            raise HTTPException(status_code=422, detail="Invalid protocol")
+        wanted_protocols.add(normalized)
+
+    if not wanted_series and not wanted_protocols:
+        return rows
+
+    titles = {}
+    if wanted_series:
+        shows = await MedusaClient(key).get_all_series()
+        if not isinstance(shows, list):
+            raise HTTPException(
+                status_code=502, detail="Invalid upstream series response"
+            )
+        for show in shows:
+            if not isinstance(show, dict):
+                raise HTTPException(
+                    status_code=502, detail="Invalid upstream series response"
+                )
+            title = show.get("title")
+            if not isinstance(title, str) or not title.strip():
+                continue
+            sid = series_id(slug_of(show))
+            if sid is None:
+                continue
+            try:
+                sid = int(sid)
+            except (TypeError, ValueError):
+                continue
+            name = normalize_title(title)
+            if not name:
+                continue
+            titles.setdefault(name, set()).add(sid)
+        titles = {
+            name: next(iter(sids)) for name, sids in titles.items() if len(sids) == 1
+        }
+        title_names = sorted(titles, key=len, reverse=True)
+
+    provider_protocols = {}
+    if wanted_protocols:
+        providers = await api(key, "GET", "providers")
+        if not isinstance(providers, list):
+            raise HTTPException(
+                status_code=502, detail="Invalid upstream providers response"
+            )
+        for provider in providers:
+            if not isinstance(provider, dict) or "id" not in provider:
+                raise HTTPException(
+                    status_code=502, detail="Invalid upstream providers response"
+                )
+            provider_protocols[provider["id"]] = (
+                normalize_protocol(provider.get("type")) or "unknown"
+            )
+
+    marker = re.compile(
+        r"^(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}|\d{4} \d{2} \d{2})(?: |$)"
+    )
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise HTTPException(status_code=502, detail="Invalid blocklist row")
+        item = dict(row)
+        if wanted_series:
+            release = item.get("release")
+            matches = set()
+            if isinstance(release, str):
+                normalized_release = normalize_title(release)
+                for name in title_names:
+                    prefix = name + " "
+                    if normalized_release.startswith(prefix) and marker.match(
+                        normalized_release[len(prefix) :]
+                    ):
+                        matches.add(titles[name])
+            if len(matches) != 1 or next(iter(matches)) not in wanted_series:
+                continue
+            item["seriesId"] = next(iter(matches))
+        if wanted_protocols:
+            provider = item.get("provider")
+            provider_id = provider.get("id") if isinstance(provider, dict) else None
+            provider_key = (
+                provider_id
+                if isinstance(provider_id, (str, int, float, tuple))
+                else None
+            )
+            protocol = provider_protocols.get(provider_key, "unknown")
+            if protocol not in wanted_protocols:
+                continue
+            item["protocol"] = protocol
+        result.append(item)
+    return result
+
+
 def _record(row: dict) -> dict:
     release = row.get("release") or ""
     lower = release.lower()
-    name = next((q for q in ("2160p", "1080p", "720p", "480p") if q in lower), "Unknown")
+    name = next(
+        (q for q in ("2160p", "1080p", "720p", "480p") if q in lower), "Unknown"
+    )
     return {
         "id": row["id"],
         "sourceTitle": release,
-        "languages": None,
+        "seriesId": row.get("seriesId"),
+        "protocol": row.get("protocol", "unknown"),
+        "size": row.get("size"),
+        "languages": [],
         "quality": {
             "quality": _QUALITIES[name],
             "revision": {"version": 1, "real": 0, "isRepack": False},
@@ -114,12 +257,11 @@ async def get_blocklist(
     protocols: Optional[list[str]] = Query(None),
     api_key: str = Depends(get_medusa_key),
 ):
-    if seriesIds or protocols:
-        raise HTTPException(501, "Filtering by seriesIds or protocols is unsupported")
     if sortKey not in _SORT_FIELDS:
         raise HTTPException(501, f"Sorting by '{sortKey}' is unsupported")
     try:
         rows = await _failed_rows(api_key)
+        rows = await filtered_rows(rows, api_key, seriesIds, protocols)
         extract = _SORT_FIELDS[sortKey]
         rows.sort(
             key=lambda row: (

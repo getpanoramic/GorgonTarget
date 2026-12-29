@@ -46,9 +46,27 @@ Replace the example Medusa hostname with one reachable from the container. A sin
 | Files | Read metadata derived from Medusa episode files. Episodes sharing a path share a file ID. File-only deletion, including bulk deletion, returns 501. |
 | Commands | RefreshSeries, RescanSeries, SeriesSearch, SeasonSearch, EpisodeSearch and selected scheduler operations. RefreshMonitoredDownloads requests a Medusa Download Handler run (FORCEADH), which can trigger configured post-processing. A started command indicates acceptance only. Accepted work stays started when Medusa exposes no correlated completion signal. Inspect status and result. Unknown IDs return 404. DELETE cancels a queued follow-up before dispatch. Once dispatched, cancellation returns 409. |
 | Calendar and history | Date filtering and series history with season and event filters. Calendar range is bounded by the Medusa schedule. Marking a historical event failed returns 501. |
-| Releases | Manual episode or season searches poll provider results for a limited time. POST requires a previously returned guid. The Medusa web action must accept the request and confirm success in JSON. |
+| Releases | Manual episode or season searches poll provider results for a limited time. POST requires a guid returned to the same API key in the last 30 minutes. The Medusa web action must accept the request and confirm success in JSON. |
 | Downloads | Read-only queue from Medusa Download Handler history by default. An explicitly configured qBittorrent adapter takes precedence. |
 | Other routes | Compatibility varies. Some legacy configuration and reporting responses remain static. OpenAPI registration is not a guarantee of feature parity. |
+
+## Searches, renames and imports
+
+Use POST /api/v3/command with a name and the fields below. Check the returned command status and result even when the HTTP response is 201.
+
+| Command | Medusa operation and limits |
+|---|---|
+| RssSync | Triggers Medusa daily search. Medusa controls the providers and selection rules. |
+| MissingEpisodeSearch | Runs Medusa backlog search. Supply seriesId or seriesIds to restrict it. Omitting both runs the full backlog and can trigger downloads or upgrades. |
+| RenameFiles | Supply seriesId and a nonempty files array of episode file IDs. Medusa applies its naming rules to the corresponding episodes. A completed request does not verify each new path. |
+| RenameSeries | Supply seriesIds or seriesId. Medusa queues a rename of all episodes in the selected series. |
+| ManualImport | Supply files with path, seriesId and episodeIds. Supports auto, copy and move. Auto uses the Medusa default. Only single-episode files under the configured POSIX download directory are eligible. Medusa must identify the same series and episode from the filename. Existing file reassignment is unsupported. |
+
+POST /api/v3/manualimport remains a preview. The ManualImport command validates the entire batch before submitting separate post-processing jobs. A later job can fail after earlier jobs have been accepted. Check Medusa before retrying.
+
+GET /api/v3/releaseprofile and /api/v3/release/profile expose global word filters as a read-only profile. Preferred words use a uniform score. An empty configuration returns an empty list.
+
+GET /api/v3/blocklist uses the failed-download database. Protocol filtering matches provider IDs. Series filtering infers a unique library title followed by an episode or date marker, so ambiguous and unrecognized titles are excluded. Deletion uses Medusa row IDs and verifies removal.
 
 ## Medusa download queue
 
