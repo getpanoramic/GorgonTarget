@@ -1,9 +1,17 @@
 import re
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..client import MedusaClient
 from ..utils import get_medusa_key
+from .config_resources import (
+    find_quality_definition,
+    indexer_config_data,
+    naming_examples,
+    quality_definition_limits,
+    quality_definitions,
+)
 
 router = APIRouter()
 
@@ -103,14 +111,28 @@ async def get_config_host_by_id(id: str, client: MedusaClient = Depends(get_medu
     return _host_data(config)
 
 
-@router.get("/api/v3/config/indexer")
+@router.get("/api/v3/config/indexer", dependencies=[Depends(get_medusa_key)])
 async def get_config_indexer(client: MedusaClient = Depends(get_medusa_client)):
+    # Legacy contract: the collection route returns the Medusa indexer
+    # provider array (id, name, enabled) expected by older clients.  The
+    # Sonarr IndexerConfigResource singleton lives at /config/indexer/{id}.
     config = await client.get_system_config()
     indexers = config.get("indexers", {}).get("indexers", {})
     return [
         {"id": data.get("id"), "name": name, "enabled": data.get("enabled")}
         for name, data in indexers.items()
     ]
+
+
+@router.get("/api/v3/config/indexer/{id}", dependencies=[Depends(get_medusa_key)])
+async def get_config_indexer_by_id(id: str, client: MedusaClient = Depends(get_medusa_client)):
+    # Singleton lookup only: never resolves against the provider array.
+    if not _is_default_singleton(id):
+        raise HTTPException(status_code=404, detail="Resource not found")
+    config = await client.get_system_config()
+    # Retention mirrors Medusa search.general.usenetRetention (safe integer
+    # fallback 0); no provider entries, fields or secrets are ever included.
+    return indexer_config_data(config)
 
 
 def _get_postprocessing(config):
@@ -156,11 +178,55 @@ async def get_config_downloadclient_by_id(id: str, client: MedusaClient = Depend
     return _download_client_config_data(config)
 
 
-@router.get("/api/v3/config/importlist")
-async def get_config_importlist(client: MedusaClient = Depends(get_medusa_client)):
+def _importlist_config_data():
     # Medusa has no import-list concept; return a truthful disabled singleton
     # matching Sonarr's ImportListConfigResource.
     return {"id": 1, "listSyncLevel": "disabled", "listSyncTag": 0}
+
+
+@router.get("/api/v3/config/importlist", dependencies=[Depends(get_medusa_key)])
+async def get_config_importlist():
+    return _importlist_config_data()
+
+
+@router.get("/api/v3/config/importlist/{id}", dependencies=[Depends(get_medusa_key)])
+async def get_config_importlist_by_id(id: str):
+    # Same disabled singleton as the collection endpoint; nothing is synced
+    # and no tag is ever assigned.
+    if not _is_default_singleton(id):
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return _importlist_config_data()
+
+
+@router.get("/api/v3/qualitydefinition")
+async def get_quality_definitions(client: MedusaClient = Depends(get_medusa_client)):
+    # Ids reuse routes.library.values so they match /qualityprofile exactly;
+    # sizes stay null because Medusa defines no size policies.
+    config = await client.get_system_config()
+    return quality_definitions(config)
+
+
+@router.get("/api/v3/qualitydefinition/limits", dependencies=[Depends(get_medusa_key)])
+async def get_quality_definition_limits():
+    # Registered before /qualitydefinition/{id}: "limits" is a static route.
+    # The bounds are the Sonarr adapter's defaults only (MB); GorgonTarget
+    # never enforces size policies.
+    return quality_definition_limits()
+
+
+@router.get("/api/v3/qualitydefinition/{id}")
+async def get_quality_definition_by_id(
+    id: str, client: MedusaClient = Depends(get_medusa_client)
+):
+    try:
+        ident = int(id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=404, detail="Resource not found")
+    config = await client.get_system_config()
+    item = find_quality_definition(config, ident)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return item
 
 
 @router.get(
@@ -334,6 +400,9 @@ _NAMING_TOKEN_REPLACEMENTS = (
     ("%Y", "{year}"),
     ("%M", "{month}"),
     ("%D", "{day}"),
+    # Sonarr-native series-title spellings accepted by the naming translator.
+    ("{Series.Title}", "{Series Title}"),
+    ("{Series_Title}", "{Series Title}"),
 )
 
 
@@ -393,6 +462,56 @@ async def get_naming(client: MedusaClient = Depends(get_medusa_client)):
 async def get_config_naming(client: MedusaClient = Depends(get_medusa_client)):
     config = await client.get_system_config()
     return _naming_data(config)
+
+
+@router.get("/api/v3/config/naming/examples", dependencies=[Depends(get_medusa_key)])
+async def get_naming_examples(
+    renameEpisodes: Optional[bool] = Query(None),
+    replaceIllegalCharacters: Optional[bool] = Query(None),
+    colonReplacementFormat: Optional[int] = Query(None),
+    customColonReplacementFormat: Optional[str] = Query(None),
+    multiEpisodeStyle: Optional[int] = Query(None),
+    standardEpisodeFormat: Optional[str] = Query(None),
+    dailyEpisodeFormat: Optional[str] = Query(None),
+    animeEpisodeFormat: Optional[str] = Query(None),
+    seriesFolderFormat: Optional[str] = Query(None),
+    seasonFolderFormat: Optional[str] = Query(None),
+    specialsFolderFormat: Optional[str] = Query(None),
+    id: Optional[int] = Query(None),
+    resourceName: Optional[str] = Query(None),
+    client: MedusaClient = Depends(get_medusa_client),
+):
+    """GET /api/v3/config/naming/examples - deterministic naming previews.
+
+    Registered before /config/naming/{id} so "examples" is not treated as an
+    id.  The response mirrors Sonarr's NamingConfigController.GetExamples: a
+    single JSON object with exactly the eight string-valued example keys
+    (singleEpisodeExample ... specialsFolderExample), each rendered against a
+    fixed local sample series (config_resources.NAMING_EXAMPLE_SAMPLE); no
+    files are ever accessed.  Multi-episode examples render the episode 2-3
+    range (e.g. S01E02-03).  String format overrides are respected - they
+    are translated from Medusa tokens first, so both Medusa-style (%SN) and
+    Sonarr-native ({Series Title}, {Series.Title}, {Series_Title}) overrides
+    work.  renameEpisodes,
+    replaceIllegalCharacters, colonReplacementFormat,
+    customColonReplacementFormat, multiEpisodeStyle, id and resourceName are
+    accepted for UI compatibility but never change the previews: examples
+    always show the configured rename result (documented adapter limitation).
+    """
+    config = await client.get_system_config()
+    base = _naming_data(config)
+    overrides = {}
+    for field, value in (
+        ("standardEpisodeFormat", standardEpisodeFormat),
+        ("dailyEpisodeFormat", dailyEpisodeFormat),
+        ("animeEpisodeFormat", animeEpisodeFormat),
+        ("seriesFolderFormat", seriesFolderFormat),
+        ("seasonFolderFormat", seasonFolderFormat),
+        ("specialsFolderFormat", specialsFolderFormat),
+    ):
+        if value:
+            overrides[field] = translate_naming_tokens(value)
+    return naming_examples(base, overrides)
 
 
 @router.get("/api/v3/config/naming/{id}")
@@ -461,6 +580,25 @@ async def get_delay_profiles(client: MedusaClient = Depends(get_medusa_client)):
             "order": 1,
         }
     ]
+
+
+# Registered before /tag/{id}: "detail" is a static route.
+@router.get("/api/v3/tag/detail", dependencies=[Depends(get_medusa_key)])
+async def get_tag_details():
+    # Medusa has no tags: truthful empty collection, never simulated.
+    return []
+
+
+@router.get("/api/v3/tag/detail/{id}", dependencies=[Depends(get_medusa_key)])
+async def get_tag_detail_by_id(id: str):
+    # No tags exist, so every id is absent; tag usage is never simulated.
+    raise HTTPException(status_code=404, detail="Resource not found")
+
+
+@router.get("/api/v3/tag/{id}", dependencies=[Depends(get_medusa_key)])
+async def get_tag_by_id(id: str):
+    # Medusa has no tags: no id can resolve and nothing is simulated.
+    raise HTTPException(status_code=404, detail="Resource not found")
 
 
 @router.get("/api/v3/tag", dependencies=[Depends(get_medusa_key)])
