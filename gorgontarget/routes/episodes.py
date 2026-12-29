@@ -32,6 +32,17 @@ from ..utils import (
 router = APIRouter()
 auth = Depends(get_medusa_key)
 
+# Medusa queues manual searches asynchronously and fills each provider's cache
+# progressively. Poll within Prismarr's 8s gateway timeout with a fixed, small
+# number of rounds so delayed providers and later pages are not lost.
+SEARCH_BUDGET = 6.5
+POLL_TARGETS = (0.15, 0.6, 1.2, 2.0, 3.0, 4.2, 5.5)
+PROVIDER_REQUEST_TIMEOUT = 1.5
+PROVIDER_PAGE_LIMIT = 100
+PROVIDER_MAX_PAGES = 5
+AUTH_STATUSES = frozenset({401, 403})
+_DEFAULT_API = api
+
 
 def episode_id(sid, season, number):
     return stable(f"episode:{sid}:{season}:{number}")
@@ -536,33 +547,193 @@ def release_metadata(provider, row):
     }
 
 
+def _header_int(headers, name):
+    try:
+        value = headers.get(name)
+        return int(value) if value is not None else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _status_of(exc):
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_missing(exc):
+    return _status_of(exc) == 404
+
+
 async def provider_results(key, pid, slug, filters):
+    """Collect a provider's cached results, following pagination when available.
+
+    A 404 means Medusa has no cached results for this provider yet (the queued
+    manual search is still running), so it is an empty poll rather than an error.
+    """
     params = {"showslug": slug}
     if isinstance(filters, dict):
         params.update(filters)
-    params["limit"] = 100
+    params["limit"] = PROVIDER_PAGE_LIMIT
+    # Keep honouring injected `api` implementations (e.g. unit test doubles).
+    injected = api is not _DEFAULT_API
+    rows = []
+    page = 1
+    total_pages = None
+    total_count = None
+    while page <= PROVIDER_MAX_PAGES:
+        call_params = dict(params, page=page)
+        headers = {}
+        try:
+            if injected:
+                data = await api(
+                    key, "GET", f"providers/{pid}/results", params=call_params
+                )
+            else:
+                res = await request(
+                    key,
+                    "GET",
+                    f"/api/v2/providers/{pid}/results",
+                    params=call_params,
+                    timeout=PROVIDER_REQUEST_TIMEOUT,
+                )
+                headers = getattr(res, "headers", {}) or {}
+                data = decode(res)
+        except Exception as exc:
+            if _is_missing(exc):
+                break
+            raise
+        if not isinstance(data, list):
+            if page == 1:
+                raise HTTPException(502, "Invalid provider results payload")
+            break
+        rows.extend(data)
+        if not data:
+            break
+        if total_pages is None:
+            total_pages = _header_int(headers, "X-Pagination-Total")
+        if total_count is None:
+            total_count = _header_int(headers, "X-Pagination-Count")
+        if total_pages is not None:
+            if page >= total_pages:
+                break
+        elif total_count is not None:
+            if len(rows) >= total_count:
+                break
+        elif len(data) < PROVIDER_PAGE_LIMIT:
+            break
+        page += 1
+    return rows
+
+
+def _enabled_providers(providers):
+    enabled = []
+    for provider in providers:
+        if not isinstance(provider, dict):
+            continue
+        pid = provider.get("id")
+        if not pid or not re.fullmatch(r"[a-zA-Z0-9_-]+", str(pid)):
+            continue
+        settings_ = provider.get("config")
+        if isinstance(settings_, dict):
+            flag = settings_.get("enabled", provider.get("enabled", True))
+        else:
+            flag = provider.get("enabled", True)
+        if flag:
+            enabled.append(provider)
+    return enabled
+
+
+async def _poll_provider(key, provider, slug, filters, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
     try:
-        data = await api(
-            key,
-            "GET",
-            f"providers/{pid}/results",
-            params=params,
+        return await asyncio.wait_for(
+            provider_results(key, provider["id"], slug, filters),
+            timeout=remaining,
         )
-    except HTTPException as exc:
-        if getattr(exc, "status_code", None) == 404:
-            return []
-        raise
-    except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        if status is None:
-            response = getattr(exc, "response", None)
-            status = getattr(response, "status_code", None)
-        if status == 404:
-            return []
-        raise
-    if not isinstance(data, list):
-        raise HTTPException(status_code=502, detail="Invalid provider results payload")
-    return data
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "Medusa timed out") from exc
+
+
+def _collect_release(
+    key,
+    sid,
+    pid,
+    provider,
+    row,
+    slug,
+    filters,
+    episodeId,
+    ep,
+    seasonNumber,
+    output,
+    seen,
+):
+    if not isinstance(row, dict):
+        return
+    if not row.get("identifier") or not row.get("release"):
+        return
+    if "episodes" in row and not isinstance(row["episodes"], list):
+        return
+    if row.get("showSlug") != slug or row.get("season") != filters["season"]:
+        return
+    if episodeId and row.get("episodes") and ep["episode"] not in row["episodes"]:
+        return
+    ident = row["identifier"]
+    guid = f"{pid}:{ident}"
+    mapped = stable(guid)
+    # First observation wins: later polls or overlapping pages must not
+    # displace an already collected release or duplicate its stable id.
+    if guid in seen or mapped in output:
+        return
+    seen.add(guid)
+    save(
+        key,
+        "release",
+        dict(
+            id=mapped,
+            guid=guid,
+            provider=pid,
+            identifier=ident,
+            expires=int(time.time()) + 1800,
+        ),
+    )
+    entry = dict(
+        id=mapped,
+        guid=guid,
+        indexer=provider.get("name", str(pid)),
+        indexerId=stable(pid),
+        title=row.get("release"),
+        seriesId=sid,
+        episodeIds=[episodeId]
+        if episodeId
+        else [episode_id(sid, seasonNumber, n) for n in row.get("episodes", [])],
+        size=row.get("size"),
+        publishDate=row.get("pubdate"),
+        seeders=row.get("seeders"),
+        leechers=row.get("leechers"),
+        quality={
+            "quality": {
+                "id": row.get("quality") or 0,
+                "name": str(row.get("quality") or "Unknown"),
+            }
+        },
+    )
+    entry.update(release_metadata(provider, row))
+    output[mapped] = entry
+
+
+def _raise_total_failure(failures):
+    for exc in failures.values():
+        if isinstance(exc, HTTPException):
+            raise HTTPException(exc.status_code, exc.detail or "Provider search failed")
+    raise HTTPException(502, "Provider search failed")
 
 
 @router.get("/api/v3/release")
@@ -572,6 +743,9 @@ async def releases(
     seasonNumber: int | None = None,
     key: str = auth,
 ):
+    started = time.monotonic()
+    deadline = started + SEARCH_BUDGET
+    ep = None
     if episodeId:
         sid, ep = (await find(key, [episodeId]))[episodeId]
         if seriesId is not None and sid != seriesId:
@@ -587,93 +761,58 @@ async def releases(
     slug = slug_for(key, sid)
     await api(key, "PUT", "search/manual", json={"showSlug": slug, **search})
     providers = await api(key, "GET", "providers")
-
-    async def results(provider):
-        pid = provider["id"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(pid)):
-            return []
-        return await provider_results(key, pid, slug, filters)
-
     if not isinstance(providers, list):
         raise HTTPException(502, "Invalid provider list")
-    enabled = []
-    for provider in providers:
-        if not isinstance(provider, dict) or not provider.get("id"):
-            continue
-        config = provider.get("config")
-        if isinstance(config, dict):
-            flag = config.get("enabled", provider.get("enabled", True))
-        else:
-            flag = provider.get("enabled", True)
-        if flag:
-            enabled.append(provider)
+    enabled = _enabled_providers(providers)
+    if not enabled:
+        return []
     output = {}
-    for delay in (0, 0.5, 1, 2, 4):
-        if not enabled:
+    seen = set()
+    failures = {}
+    succeeded = False
+    for target in POLL_TARGETS:
+        now = time.monotonic()
+        if now >= deadline:
             break
-        await asyncio.sleep(delay)
-        groups = await asyncio.gather(*(results(p) for p in enabled))
+        delay = min(max(0.0, target - (now - started)), max(0.0, deadline - now))
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if time.monotonic() >= deadline:
+            break
+        groups = await asyncio.gather(
+            *(_poll_provider(key, p, slug, filters, deadline) for p in enabled),
+            return_exceptions=True,
+        )
         for provider, group in zip(enabled, groups):
             pid = provider["id"]
-            for row in group:
-                if not isinstance(row, dict):
-                    continue
-                if not row.get("identifier") or not row.get("release"):
-                    continue
-                if "episodes" in row and not isinstance(row["episodes"], list):
-                    continue
-                if (
-                    row.get("showSlug") != slug
-                    or row.get("season") != filters["season"]
-                ):
-                    continue
-                if (
-                    episodeId
-                    and row.get("episodes")
-                    and ep["episode"] not in row["episodes"]
-                ):
-                    continue
-                ident = row["identifier"]
-                guid = f"{pid}:{ident}"
-                mapped = stable(guid)
-                save(
+            if isinstance(group, BaseException):
+                status = _status_of(group)
+                if status in AUTH_STATUSES:
+                    if isinstance(group, HTTPException):
+                        raise group
+                    raise HTTPException(status, "Medusa authentication failed")
+                failures[pid] = group
+                continue
+            succeeded = True
+            failures.pop(pid, None)
+            rows = group if isinstance(group, list) else []
+            for row in rows:
+                _collect_release(
                     key,
-                    "release",
-                    dict(
-                        id=mapped,
-                        guid=guid,
-                        provider=pid,
-                        identifier=ident,
-                        expires=int(time.time()) + 1800,
-                    ),
+                    sid,
+                    pid,
+                    provider,
+                    row,
+                    slug,
+                    filters,
+                    episodeId,
+                    ep,
+                    seasonNumber,
+                    output,
+                    seen,
                 )
-                output[guid] = dict(
-                    id=mapped,
-                    guid=guid,
-                    indexer=provider.get("name", str(pid)),
-                    indexerId=stable(pid),
-                    title=row.get("release"),
-                    seriesId=sid,
-                    episodeIds=[episodeId]
-                    if episodeId
-                    else [
-                        episode_id(sid, seasonNumber, n)
-                        for n in row.get("episodes", [])
-                    ],
-                    size=row.get("size"),
-                    publishDate=row.get("pubdate"),
-                    seeders=row.get("seeders"),
-                    leechers=row.get("leechers"),
-                    quality={
-                        "quality": {
-                            "id": row.get("quality") or 0,
-                            "name": str(row.get("quality") or "Unknown"),
-                        }
-                    },
-                )
-                output[guid].update(release_metadata(provider, row))
-        if output:
-            break
+    if not succeeded and failures:
+        _raise_total_failure(failures)
     return list(output.values())
 
 

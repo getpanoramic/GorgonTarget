@@ -1,13 +1,23 @@
 import asyncio
+import hashlib
+import threading
+import weakref
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from ..backend import series_id, slug_of
+from ..backend import scope, series_id, slug_of
 from ..client import MedusaClient
+from ..settings import settings
 from ..utils import get_medusa_key
+from . import wanted_cache
 from .episodes import load, render
 
 router = APIRouter(prefix="/api/v3", tags=["wanted"])
+
+_READ_CONCURRENCY = 4
+_SHOW_BATCH = 32
+_GATES = weakref.WeakKeyDictionary()
+_GATES_LOCK = threading.Lock()
 
 
 def _state(ep):
@@ -35,34 +45,132 @@ def _cutoff(row, preferred):
     return quality not in preferred and quality < max(preferred)
 
 
+_FILE_STATES = {"downloaded", "snatched", "archived"}
+_MISSING_STATES = {"wanted", "3"}
+_CUTOFF_STATES = {"downloaded", "4"}
+
+
+def _episode_fields(ep):
+    return "season" in ep and "episode" in ep
+
+
+def _raw_has_file(ep):
+    if _episode_fields(ep):
+        return bool((ep.get("file") or {}).get("location"))
+    return _state(ep) in _FILE_STATES
+
+
+def _raw_quality(ep):
+    if _episode_fields(ep):
+        raw = ep.get("quality") or 0
+        try:
+            return int(raw)
+        except (KeyError, TypeError, ValueError):
+            return 0
+    # Renderer default for downloaded episodes without season/episode fields.
+    return 1
+
+
+def _gate():
+    loop = asyncio.get_running_loop()
+    with _GATES_LOCK:
+        gate = _GATES.get(loop)
+        if gate is None:
+            gate = asyncio.Semaphore(_READ_CONCURRENCY)
+            _GATES[loop] = gate
+    return gate
+
+
+def _tenant(key):
+    # Cache raw snapshots per Medusa tenant and local state database. Keeping
+    # the state DB in the key ensures cached raw episode inputs are not reused
+    # after the local identifier-record store has been replaced.
+    state = hashlib.sha256(str(settings.state_db).encode()).hexdigest()[:16]
+    return f"{scope(key)}:{state}"
+
+
+def invalidate_wanted(key=None):
+    """Synchronously invalidate cached wanted inputs for one API key (or all)."""
+    wanted_cache.invalidate(None if key is None else _tenant(key))
+
+
+def _weight(value, factor):
+    try:
+        size = len(value)
+    except TypeError:
+        size = 1
+    return max(1, size * factor)
+
+
+async def _cached(key, entry_key, loader, factor):
+    async def bounded():
+        async with _gate():
+            return await loader()
+
+    return await wanted_cache.get_or_load(
+        _tenant(key),
+        entry_key,
+        bounded,
+        weight_fn=lambda value: _weight(value, factor),
+        ttl=wanted_cache.ttl_seconds(),
+    )
+
+
+async def _shows(key, client):
+    return await _cached(key, ("shows",), client.get_all_series, 8)
+
+
+async def _config(key, client):
+    return await _cached(key, ("config",), client.get_system_config, 8)
+
+
+async def _episodes(key, sid, client):
+    return await _cached(
+        key, ("episodes", sid), lambda: load(key, sid, client), 4
+    )
+
+
+async def _series(key, sid, client):
+    return await _cached(
+        key, ("series", sid), lambda: client.get_series_by_id(sid), 8
+    )
+
+
 async def _gather(key, kind, need_config=False):
     client = MedusaClient(key)
-    shows = await client.get_all_series()
-    cfg = await client.get_system_config() if need_config or kind == "cutoff" else {}
-    gate = asyncio.Semaphore(4)
+    shows = await _shows(key, client)
+    cfg = await _config(key, client) if need_config else {}
+    is_missing = kind == "missing"
 
     async def one(show):
         sid = series_id(slug_of(show))
         preferred = _preferred(show.get("config"))
+        if not is_missing and not preferred:
+            return []
         title = str(show.get("title") or show.get("seriesName") or show.get("name") or "")
-        async with gate:
-            episodes = await load(key, sid, client)
+        episodes = await _episodes(key, sid, client)
+        max_preferred = max(preferred) if preferred else 0
         found = []
         for ep in episodes:
-            row = render(sid, ep, True)
-            if kind == "missing":
-                keep = not row.get("hasFile") and _state(ep) in {"wanted", "3"}
+            state = _state(ep)
+            if is_missing:
+                if state not in _MISSING_STATES or _raw_has_file(ep):
+                    continue
             else:
-                keep = (
-                    row.get("hasFile")
-                    and _state(ep) in {"downloaded", "4"}
-                    and _cutoff(row, preferred)
-                )
-            if keep:
-                found.append((sid, title, row))
+                if state not in _CUTOFF_STATES or not _raw_has_file(ep):
+                    continue
+                quality = _raw_quality(ep)
+                if quality in preferred or quality >= max_preferred:
+                    continue
+            row = render(sid, ep, True)
+            found.append((sid, title, row))
         return found
 
-    groups = await asyncio.gather(*(one(show) for show in shows))
+    shows = shows if isinstance(shows, list) else list(shows)
+    groups = []
+    for offset in range(0, len(shows), _SHOW_BATCH):
+        batch = shows[offset : offset + _SHOW_BATCH]
+        groups.extend(await asyncio.gather(*(one(show) for show in batch)))
     return client, cfg, [item for group in groups for item in group]
 
 
@@ -134,13 +242,11 @@ async def _page(
         from .library import profiles
         from .series import translate
 
-        gate = asyncio.Semaphore(4)
+        sids = {row["seriesId"] for row in rows}
 
         async def series(sid):
-            async with gate:
-                return sid, translate(await client.get_series_by_id(sid), profiles(key, cfg))
+            return sid, translate(await _series(key, sid, client), profiles(key, cfg))
 
-        sids = {row["seriesId"] for row in rows}
         mapped = dict(await asyncio.gather(*(series(sid) for sid in sids)))
         for row in rows:
             row["series"] = mapped[row["seriesId"]]
