@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict
 from ..backend import api, config, one, series_id, stable
 from ..settings import settings
 from ..utils import get_medusa_key
-from .episodes import episode_id
+from .episodes import episode_id, get_episodes
+from .medusa_queue import medusa_snapshot
+from .series import core_all_series
 
 router = APIRouter(prefix="/api/v3")
 auth = Depends(get_medusa_key)
@@ -103,6 +105,44 @@ async def annotate(key, rows):
     return rows
 
 
+async def queue_rows(key, with_annotate=True):
+    if settings.qbit_url and settings.qbit_category:
+        async with session(key) as client:
+            rows = await snapshot(client)
+        return await annotate(key, rows) if with_annotate else rows
+    return await medusa_snapshot(key)
+
+
+async def embed(key, rows, include_series, include_episode):
+    if not rows:
+        return rows
+    sids = {row.get("seriesId") for row in rows if row.get("seriesId") is not None}
+    if not sids:
+        return rows
+    if include_series:
+        series_by_id = {
+            item["id"]: item
+            for item in await core_all_series(key)
+            if item.get("id") is not None
+        }
+        for row in rows:
+            sid = row.get("seriesId")
+            if sid in series_by_id:
+                row["series"] = series_by_id[sid]
+    if include_episode:
+        episodes_by_id = {}
+        for sid in sorted(sids, key=str):
+            for episode in await get_episodes(seriesId=sid, episodeIds=None, key=key):
+                eid = episode.get("id")
+                if eid is not None:
+                    episodes_by_id[eid] = episode
+        for row in rows:
+            eid = row.get("episodeId")
+            if eid in episodes_by_id:
+                row["episode"] = episodes_by_id[eid]
+    return rows
+
+
 @router.get("/queue")
 async def queue(
     page: int = Query(1, ge=1),
@@ -111,29 +151,36 @@ async def queue(
     status: str | None = None,
     protocol: str | None = None,
     includeUnknownSeriesItems: bool = True,
+    includeSeries: bool = False,
+    includeEpisode: bool = False,
     sortKey: str | None = None,
     sortDirection: str = "ascending",
     key: str = auth,
 ):
-    async with session(key) as client:
-        rows = await snapshot(client)
+    rows = await queue_rows(key)
     if status:
-        rows = [r for r in rows if r["status"] == status.lower()]
+        rows = [r for r in rows if str(r.get("status") or "").lower() == status.lower()]
     if protocol:
-        rows = [r for r in rows if r["protocol"] == protocol.lower()]
-    if rows:
-        rows = await annotate(key, rows)
+        rows = [r for r in rows if str(r.get("protocol") or "").lower() == protocol.lower()]
     if seriesIds:
         rows = [r for r in rows if r.get("seriesId") in seriesIds]
     if not includeUnknownSeriesItems:
         rows = [r for r in rows if r.get("seriesId")]
     if sortKey in ("title", "size", "sizeleft", "status"):
-        rows.sort(key=lambda r: r[sortKey], reverse=sortDirection.lower() == "descending")
+        rows.sort(
+            key=lambda r: (
+                r.get(sortKey) is None,
+                r.get(sortKey) if r.get(sortKey) is not None else "",
+            ),
+            reverse=sortDirection.lower() == "descending",
+        )
+    records = rows[(page - 1) * pageSize : page * pageSize]
+    records = await embed(key, records, includeSeries, includeEpisode)
     return dict(
         page=page,
         pageSize=pageSize,
         totalRecords=len(rows),
-        records=rows[(page - 1) * pageSize : page * pageSize],
+        records=records,
     )
 
 
@@ -145,27 +192,21 @@ async def queue_details(
     includeEpisode: bool = False,
     key: str = auth,
 ):
-    if includeSeries or includeEpisode:
-        raise HTTPException(
-            501, "Embedding series and episode resources is not supported by this adapter"
-        )
-    async with session(key) as client:
-        rows = await annotate(key, await snapshot(client))
+    rows = await queue_rows(key)
     if seriesId is not None:
         rows = [r for r in rows if r.get("seriesId") == seriesId]
     if episodeIds:
         rows = [r for r in rows if r.get("episodeId") in episodeIds]
-    return rows
+    return await embed(key, rows, includeSeries, includeEpisode)
 
 
 @router.get("/queue/status")
 async def queue_status(key: str = auth):
-    async with session(key) as client:
-        rows = await snapshot(client)
+    rows = await queue_rows(key, with_annotate=False)
     return dict(
         totalCount=len(rows),
         count=len(rows),
-        errors=any(r["status"] == "failed" for r in rows),
+        errors=any(r.get("status") == "failed" for r in rows),
         warnings=False,
     )
 

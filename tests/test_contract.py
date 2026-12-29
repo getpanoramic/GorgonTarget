@@ -279,7 +279,10 @@ async def test_history_release(proxy):
 async def test_unsupported_is_explicit(proxy, verb, path):
     c, log = proxy
     assert (await c.request(verb, path)).status_code == 501
-    assert not log
+    if verb == "get" and path in ("queue", "queue/status", "queue/details"):
+        assert log == [("GET", "config", None, {})]
+    else:
+        assert not log
 
 
 async def test_downloads(proxy, monkeypatch):

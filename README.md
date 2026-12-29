@@ -47,12 +47,18 @@ Replace the example Medusa hostname with one reachable from the container. A sin
 | Commands | RefreshSeries, RescanSeries, SeriesSearch, SeasonSearch, EpisodeSearch and selected scheduler operations. Accepted work stays started when Medusa exposes no correlated completion signal. Inspect status and result. Unknown IDs return 404. DELETE cancels a queued follow-up before dispatch. Once dispatched, cancellation returns 409. |
 | Calendar and history | Date filtering and series history with season and event filters. Calendar range is bounded by the Medusa schedule. Marking a historical event failed returns 501. |
 | Releases | Manual episode or season searches poll provider results for a limited time. POST requires a previously returned guid. The Medusa web action must accept the request and confirm success in JSON. |
-| Downloads | Optional qBittorrent adapter described below. No automatic fallback to internal Medusa queues. |
+| Downloads | Read-only queue from Medusa Download Handler history by default. An explicitly configured qBittorrent adapter takes precedence. |
 | Other routes | Compatibility varies. Some legacy configuration and reporting responses remain static. OpenAPI registration is not a guarantee of feature parity. |
+
+## Medusa download queue
+
+With Medusa's Download Handler enabled, GET /api/v3/queue, /api/v3/queue/details and /api/v3/queue/status use the latest 500 flat history events. Each active episode counts once per download. Paused, downloading and extracting items appear until a terminal state is recorded. Entries without an actionable client status are excluded.
+
+The queue reflects the last handler update. Older transfers outside the window can be missing. Remaining bytes and ETA are unavailable. Reads never force a refresh or change the client. If the handler is disabled or absent, these routes return HTTP 501. Removing, grabbing or retrying downloads through this source is unsupported.
 
 ## Optional qBittorrent adapter
 
-Configure QBIT_URL with the Web UI base URL and QBIT_CATEGORY with a dedicated Medusa TV category. Set QBIT_USERNAME and QBIT_PASSWORD through the process environment when authentication is required. Leave the URL or category unset to disable the adapter. Queue routes then return 501.
+Configure QBIT_URL with the Web UI base URL and QBIT_CATEGORY with a dedicated Medusa TV category. Set QBIT_USERNAME and QBIT_PASSWORD through the process environment when authentication is required. Leave the URL or category unset to disable the adapter. Queue reads then use Medusa.
 
 Only torrents in the selected category are shown. Matching to episodes uses infoHash from recent Medusa history, so a transfer may have no episode metadata. DELETE removes the selected torrent from qBittorrent with deleteFiles=false. Blocklisting and category changes are unsupported. Any valid Medusa key can operate on this category. Use a dedicated category and trusted clients.
 
