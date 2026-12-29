@@ -145,6 +145,15 @@ def _parse_event_types(value):
 
 
 def _to_timestamp(value):
+    if isinstance(value, (int, str)):
+        text = str(value)
+        if len(text) == 14 and text.isdigit():
+            try:
+                return datetime.strptime(text, "%Y%m%d%H%M%S").replace(
+                    tzinfo=timezone.utc
+                ).timestamp()
+            except ValueError:
+                return None
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -248,7 +257,13 @@ def _flatten_history(data):
     return rows
 
 
-async def _fetch_history_rows(api_key, target_series=None, sort_key="date", descending=True):
+async def _fetch_history_rows(
+    api_key,
+    target_series=None,
+    sort_key="date",
+    descending=True,
+    since_timestamp=None,
+):
     from ..backend import slug_for
 
     series_slug = slug_for(api_key, target_series) if target_series else None
@@ -299,7 +314,16 @@ async def _fetch_history_rows(api_key, target_series=None, sort_key="date", desc
         page_rows = _flatten_history(data)
         if not page_rows:
             break
+        older_found = False
         for row in page_rows:
+            row_timestamp = _to_timestamp(row.get("actionDate"))
+            if (
+                since_timestamp is not None
+                and row_timestamp is not None
+                and row_timestamp < since_timestamp
+            ):
+                older_found = True
+                break
             row_id = row.get("id")
             if row_id is not None:
                 key = str(row_id)
@@ -308,6 +332,8 @@ async def _fetch_history_rows(api_key, target_series=None, sort_key="date", desc
                 seen_ids.add(key)
             rows.append(row)
 
+        if older_found:
+            break
         done = False
         if total_rows is not None and len(rows) >= total_rows:
             done = True
@@ -465,6 +491,48 @@ def _strip_extras(record, include_series, include_episode):
     return record
 
 
+async def _fetch_history_page(
+    api_key, sort_key="date", descending=True, page=1, limit=10
+):
+    medusa_field = {"date": "date", "eventtype": "action", "quality": "quality"}.get(
+        sort_key, "date"
+    )
+    direction = "desc" if descending else "asc"
+    sort_value = json.dumps(
+        [{"field": medusa_field, "type": direction}], separators=(",", ":")
+    )
+    params = {"page": page, "limit": limit, "sort": sort_value, "filter": "{}"}
+    res = await async_client.get(
+        "/api/v2/history", params=params, headers=medusa_headers(api_key)
+    )
+    if res.status_code != 200:
+        raise HTTPException(res.status_code, "History unavailable")
+    try:
+        data = res.json()
+    except ValueError as exc:
+        raise HTTPException(502, "Invalid history response") from exc
+    if not isinstance(data, list):
+        raise HTTPException(502, "Invalid history response")
+    headers = getattr(res, "headers", {}) or {}
+    total_rows = _header_int(headers, "X-Pagination-Count")
+    if total_rows is None:
+        return None
+    rows = _flatten_history(data)
+    if len(rows) != len(data):
+        return None
+    seen_ids = set()
+    unique_rows = []
+    for row in rows:
+        row_id = row.get("id")
+        if row_id is not None:
+            key = str(row_id)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+        unique_rows.append(row)
+    return unique_rows, total_rows
+
+
 @router.get("/api/v3/history")
 async def get_history(
     page: int = Query(1),
@@ -484,6 +552,45 @@ async def get_history(
 ):
     try:
         sort_key, descending = _normalize_sort(sortKey, sortDirection)
+        page_number = max(1, _safe_int(page, 1))
+        size = max(1, _safe_int(pageSize, 10))
+        unfiltered = targetSeries is None and not any(
+            (
+                seriesIds,
+                eventType,
+                episodeId is not None,
+                downloadId not in (None, ""),
+                languages,
+                quality,
+            )
+        )
+        if unfiltered and sort_key == "date":
+            paged = await _fetch_history_page(
+                api_key,
+                sort_key=sort_key,
+                descending=descending,
+                page=page_number,
+                limit=size,
+            )
+            if paged is not None:
+                page_rows, total_records = paged
+                mapped = [
+                    (raw, _map_record(raw, (page_number - 1) * size + index, targetSeries))
+                    for index, raw in enumerate(page_rows)
+                ]
+                records = [
+                    _strip_extras(record, includeSeries, includeEpisode)
+                    for _, record in mapped
+                ]
+                logger.debug(f"Returning {len(records)} records to client.")
+                return {
+                    "page": page_number,
+                    "pageSize": size,
+                    "sortKey": sortKey or "date",
+                    "sortDirection": "ascending" if not descending else "descending",
+                    "totalRecords": total_records,
+                    "records": records,
+                }
         rows = await _fetch_history_rows(
             api_key, targetSeries, sort_key=sort_key, descending=descending
         )
@@ -568,7 +675,12 @@ async def history_since(
         raise HTTPException(422, "Invalid date")
 
     try:
-        rows = await _fetch_history_rows(api_key, sort_key="date", descending=True)
+        rows = await _fetch_history_rows(
+            api_key,
+            sort_key="date",
+            descending=True,
+            since_timestamp=since_timestamp,
+        )
         event_filter = _parse_event_types(eventType)
         matched = []
         for index, raw in enumerate(rows):
