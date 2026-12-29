@@ -34,12 +34,9 @@ async def get_languages():
     ]
 
 
-@router.get("/api/v3/system/task")
-async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
-    client = MedusaClient(api_key)
-    config = await client.get_system_config()
-    schedulers = config.get("system", {}).get("schedulers", [])
-
+def _system_task_rows(config):
+    """Build the Sonarr v3 task rows from Medusa system schedulers (stable ids)."""
+    schedulers = config.get("system", {}).get("schedulers", []) or []
     return [
         {
             "id": stable(s.get("key") or s.get("name") or f"scheduler:{i}"),
@@ -53,6 +50,27 @@ async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
         }
         for i, s in enumerate(schedulers)
     ]
+
+
+@router.get("/api/v3/system/task")
+async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
+    client = MedusaClient(api_key)
+    config = await client.get_system_config()
+    return _system_task_rows(config)
+
+
+@router.get("/api/v3/system/task/{id}")
+async def get_system_task_by_id(id: str, api_key: str = Depends(get_medusa_key)):
+    client = MedusaClient(api_key)
+    config = await client.get_system_config()
+    try:
+        wanted = int(id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=404, detail="Task not found")
+    for row in _system_task_rows(config):
+        if row["id"] == wanted:
+            return row
+    raise HTTPException(status_code=404, detail="Task not found")
 
 
 @router.post("/api/v3/system/task/{task_name}")
