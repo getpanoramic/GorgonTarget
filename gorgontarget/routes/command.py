@@ -31,7 +31,7 @@ async def actions(key, c):
     }
     if name in global_search:
         return [("PUT", "search/" + global_search[name], None)]
-    if name in ("checkforupdates", "downloadhandler"):
+    if name in ("checkforupdates", "downloadhandler", "refreshmonitoreddownloads"):
         return [
             (
                 "POST",

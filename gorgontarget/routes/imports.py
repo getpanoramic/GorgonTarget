@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from ..backend import api, remember_shows, series_id, slug_of, stable
 from ..client import MedusaClient
-from ..utils import get_medusa_key
+from ..utils import build_sonarr_images, get_medusa_key
 
 router = APIRouter(prefix="/api/v3", tags=["ManualImport"])
 auth = Depends(get_medusa_key)
@@ -313,7 +313,7 @@ async def _resolve_series(key: str, show: Any) -> tuple[int, dict] | None:
         "genres": detailed.get("genres") or [],
         "path": detailed.get("location") or detailed.get("path"),
         "alternateTitles": [],
-        "images": [],
+        "images": build_sonarr_images(sid),
         "seasons": [],
         "tags": [],
     }

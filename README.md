@@ -4,7 +4,7 @@ GorgonTarget translates a subset of Sonarr v3 requests into PyMedusa v2 operatio
 
 ## Run locally
 
-Use Python 3.11 or later. Set MEDUSA_URL to the Medusa base URL without /api/v2. Supply the Medusa key in the X-Api-Key request header, including for artwork. Query keys remain accepted for older clients and can appear in access logs. Disable access logging at the proxy and any reverse proxy if those clients are used.
+Use Python 3.11 or later. Set MEDUSA_URL to the Medusa base URL without /api/v2. Supply the Medusa key in the X-Api-Key request header, including when requesting artwork without a ticket. Series metadata includes relative MediaCover paths and absolute remote URLs. Each generated ticket grants read access to a single series and artwork type for up to 24 hours. Tickets and the associated credentials live in memory in one worker. Restarting the process or evicting old entries from the 16,384-ticket cache invalidates those links. Refresh metadata to renew them. Keep ticket URLs private and redact query strings in access logs. Query keys remain accepted for older clients and can appear in access logs. Disable access logging at the proxy and any reverse proxy if those clients are used.
 
     python -m pip install -r requirements.txt
     python -m uvicorn gorgontarget.main:app --host 127.0.0.1 --port 8888 --workers 1 --no-access-log
@@ -44,7 +44,7 @@ Replace the example Medusa hostname with one reachable from the container. A sin
 | Episodes | Reads by series, episode ID and file ID. IDs are derived from series and episode coordinates. Old cached IDs may require a client refresh. Cold lookups can scan the library. |
 | Monitoring | Series monitoring inverts paused. Episode toggles change Wanted to Skipped or Skipped/ Ignored to Wanted. Protected states and existing files return 409 for conflicting changes. Partial batches return 207 with per-item results. |
 | Files | Read metadata derived from Medusa episode files. Episodes sharing a path share a file ID. File-only deletion, including bulk deletion, returns 501. |
-| Commands | RefreshSeries, RescanSeries, SeriesSearch, SeasonSearch, EpisodeSearch and selected scheduler operations. Accepted work stays started when Medusa exposes no correlated completion signal. Inspect status and result. Unknown IDs return 404. DELETE cancels a queued follow-up before dispatch. Once dispatched, cancellation returns 409. |
+| Commands | RefreshSeries, RescanSeries, SeriesSearch, SeasonSearch, EpisodeSearch and selected scheduler operations. RefreshMonitoredDownloads requests a Medusa Download Handler run (FORCEADH), which can trigger configured post-processing. A started command indicates acceptance only. Accepted work stays started when Medusa exposes no correlated completion signal. Inspect status and result. Unknown IDs return 404. DELETE cancels a queued follow-up before dispatch. Once dispatched, cancellation returns 409. |
 | Calendar and history | Date filtering and series history with season and event filters. Calendar range is bounded by the Medusa schedule. Marking a historical event failed returns 501. |
 | Releases | Manual episode or season searches poll provider results for a limited time. POST requires a previously returned guid. The Medusa web action must accept the request and confirm success in JSON. |
 | Downloads | Read-only queue from Medusa Download Handler history by default. An explicitly configured qBittorrent adapter takes precedence. |

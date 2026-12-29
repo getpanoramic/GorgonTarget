@@ -47,7 +47,7 @@ async def proxy(async_app_client, monkeypatch):
         path = r.url.path.removeprefix("/api/v2/")
         body = json.loads(r.content) if r.content else None
         log.append((r.method, path, body, dict(r.url.params)))
-        if r.headers.get("x-api-key") == "rejected":
+        if r.headers.get("x-api-key") not in {"fixture-secret", "other"}:
             return httpx.Response(401)
         if path == "config":
             return httpx.Response(200, json=cfg)
@@ -328,7 +328,7 @@ async def test_contract_errors(proxy):
     assert (await c.get("health", headers=rejected)).json()[0]["type"] == "error"
     assert (await c.get("history/series?seriesId=42", headers=rejected)).status_code == 401
     assert (await c.get("calendar?start=nonsense")).status_code == 422
-    assert (await c.post("command", json={"name": "RefreshMonitoredDownloads"})).status_code == 501
+    assert (await c.post("command", json={"name": "UnknownGorgonCommand"})).status_code == 501
     assert (await c.post("command", json={"name": "EpisodeSearch"})).status_code == 422
     assert (await c.post("release", json={"guid": "unseen"})).status_code == 404
 
@@ -554,7 +554,7 @@ async def test_compact_collections_and_detail(proxy):
     images = row["images"]
     if isinstance(images, dict):
         images = [images]
-    assert images and all(i["remoteUrl"] == i["url"] for i in images)
+    assert images and all(i["url"].startswith("/MediaCover/") and "?ticket=" in i["remoteUrl"] for i in images)
     await c.get("series/42")
     await c.get("episode?seriesId=42")
     for _, path, _, params in log:
@@ -672,3 +672,212 @@ async def test_discovered_profiles(proxy):
     assert (await c.delete(path)).status_code == 409
     assert (await c.get(path, headers={"X-Api-Key": "other"})).status_code == 404
     assert (await c.post("qualityprofile", json=dict(row, name="copy"))).json()["id"] == 2
+
+
+def test_artwork_expiry_and_isolation(monkeypatch):
+    import time
+    import types
+    from collections import OrderedDict
+
+    import pytest
+    from fastapi import HTTPException
+
+    import gorgontarget.artwork as a
+
+    clock = [time.monotonic()]
+    monkeypatch.setattr(a, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(a, "_BY_TOKEN", OrderedDict())
+    monkeypatch.setattr(a, "_BY_COMBO", OrderedDict())
+
+    key, series_id, asset = "key-1", 42, "poster.jpg"
+    token = a._grant(key, series_id, asset)
+    assert a._grant(key, series_id, asset) == token
+    assert a._grant("key-2", series_id, asset) != token
+    assert a._grant(key, 43, asset) != token
+    assert a._grant(key, series_id, "fanart.jpg") != token
+
+    with pytest.raises(HTTPException):
+        a.resolve_ticket(token, series_id, "wrong.jpg")
+    assert a._grant(key, series_id, asset) == token
+    assert token in a._BY_TOKEN
+
+    clock[0] += a._TTL + 1
+    assert a._grant(key, series_id, asset) != token
+    assert token not in a._BY_TOKEN
+
+
+async def test_series_images_are_rewritten_to_ticketed_proxy_urls(proxy):
+    from urllib.parse import parse_qs, urlsplit
+
+    c, log = proxy
+    response = await c.get("series")
+    assert response.status_code == 200
+    series_list = response.json()
+    assert isinstance(series_list, list)
+    series = next(item for item in series_list if item["id"] == 42)
+    assert "fixture-secret" not in response.text
+    images = series["images"]
+    assert isinstance(images, list)
+    assert {image["coverType"] for image in images} == {
+        "poster",
+        "banner",
+        "fanart",
+    }
+    for image in images:
+        cover_type = image["coverType"]
+        relative = urlsplit(image["url"])
+        absolute = urlsplit(image["remoteUrl"])
+        assert relative.scheme == ""
+        assert relative.netloc == ""
+        assert relative.path.startswith("/MediaCover/42/")
+        assert cover_type in relative.path
+        assert absolute.scheme == "http"
+        assert absolute.netloc == "proxy"
+        assert absolute.path == relative.path
+        assert relative.query
+        assert absolute.query
+        assert parse_qs(relative.query).get("ticket")
+        assert parse_qs(absolute.query).get("ticket")
+        assert "fixture-secret" not in image["url"]
+        assert "fixture-secret" not in image["remoteUrl"]
+    poster = next(image for image in images if image["coverType"] == "poster")
+    assert poster["url"].startswith("/MediaCover/42/poster.jpg?ticket=")
+    assert poster["remoteUrl"].startswith(
+        "http://proxy/MediaCover/42/poster.jpg?ticket="
+    )
+    assert series["remotePoster"].startswith(
+        "http://proxy/MediaCover/42/poster.jpg?ticket="
+    )
+    remote_poster = urlsplit(series["remotePoster"])
+    assert remote_poster.netloc == "proxy"
+    assert parse_qs(remote_poster.query).get("ticket")
+    assert "fixture-secret" not in series["remotePoster"]
+
+
+async def test_ticketed_image_url_is_scoped_and_works_without_api_key(proxy):
+    from urllib.parse import parse_qs, urlsplit, urlunsplit
+
+    c, log = proxy
+    response = await c.get("series")
+    assert response.status_code == 200
+    series = next(item for item in response.json() if item["id"] == 42)
+    poster = next(
+        image for image in series["images"] if image["coverType"] == "poster"
+    )
+    poster_url = poster["remoteUrl"]
+    poster_parts = urlsplit(poster_url)
+    ticket = parse_qs(poster_parts.query)["ticket"][0]
+    assert ticket
+
+    del c.headers["X-Api-Key"]
+
+    image_response = await c.get(poster_url)
+    assert image_response.status_code == 200
+    assert isinstance(image_response.content, bytes)
+    assert image_response.content
+
+    wrong_series_path = poster_parts.path.replace(
+        "/MediaCover/42/", "/MediaCover/43/", 1
+    )
+    assert wrong_series_path != poster_parts.path
+    wrong_series_url = urlunsplit(
+        (
+            poster_parts.scheme,
+            poster_parts.netloc,
+            wrong_series_path,
+            poster_parts.query,
+            "",
+        )
+    )
+    wrong_series_response = await c.get(wrong_series_url)
+    assert wrong_series_response.status_code == 401
+
+    banner = next(
+        image for image in series["images"] if image["coverType"] == "banner"
+    )
+    banner_path = urlsplit(banner["url"]).path
+    wrong_asset_url = urlunsplit(
+        (
+            poster_parts.scheme,
+            poster_parts.netloc,
+            banner_path,
+            poster_parts.query,
+            "",
+        )
+    )
+    assert wrong_asset_url != poster_url
+    wrong_asset_response = await c.get(wrong_asset_url)
+    assert wrong_asset_response.status_code == 401
+
+    missing_ticket_url = urlunsplit(
+        (poster_parts.scheme, poster_parts.netloc, poster_parts.path, "", "")
+    )
+    missing_ticket_response = await c.get(missing_ticket_url)
+    assert missing_ticket_response.status_code == 401
+
+    series_with_header_token = await c.get(
+        "series", headers={"X-Api-Key": ticket}
+    )
+    assert series_with_header_token.status_code == 401
+    series_with_query_token = await c.get("series", params={"apikey": ticket})
+    assert series_with_query_token.status_code == 401
+    series_with_ticket_query = await c.get("series", params={"ticket": ticket})
+    assert series_with_ticket_query.status_code == 401
+
+    c.headers["X-Api-Key"] = "fixture-secret"
+
+
+async def test_series_image_urls_respect_https_forwarded_proto(proxy):
+    from urllib.parse import parse_qs, urlsplit
+
+    c, log = proxy
+    response = await c.get("series", headers={"X-Forwarded-Proto": "https"})
+    assert response.status_code == 200
+    assert "fixture-secret" not in response.text
+    series = next(item for item in response.json() if item["id"] == 42)
+    for image in series["images"]:
+        assert image["url"].startswith("/MediaCover/42/")
+        assert image["remoteUrl"].startswith("https://proxy/MediaCover/42/")
+        parts = urlsplit(image["remoteUrl"])
+        assert parts.scheme == "https"
+        assert parts.netloc == "proxy"
+        assert parse_qs(parts.query).get("ticket")
+        assert "fixture-secret" not in image["remoteUrl"]
+    poster = next(
+        image for image in series["images"] if image["coverType"] == "poster"
+    )
+    assert poster["remoteUrl"].startswith(
+        "https://proxy/MediaCover/42/poster.jpg?ticket="
+    )
+    assert series["remotePoster"].startswith(
+        "https://proxy/MediaCover/42/poster.jpg?ticket="
+    )
+
+
+async def test_refresh_monitored_downloads_command_translates_to_upstream_operation(
+    monkeypatch, proxy
+):
+    import httpx
+
+    calls = []
+
+    async def fake_request(key, verb, path, **kwargs):
+        calls.append((key, verb, path, kwargs))
+        return httpx.Response(201, json={})
+
+    monkeypatch.setattr("gorgontarget.routes.command.request", fake_request)
+    c, log = proxy
+    response = await c.post(
+        "command", json={"name": "RefreshMonitoredDownloads"}
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == "RefreshMonitoredDownloads"
+    assert body["status"] == "started"
+    assert "id" in body
+    assert body["id"] is not None
+    assert len(calls) == 1
+    key, verb, path, kwargs = calls[0]
+    assert verb.upper() == "POST"
+    assert path == "/api/v2/system/operation"
+    assert kwargs["json"] == {"type": "FORCEADH"}

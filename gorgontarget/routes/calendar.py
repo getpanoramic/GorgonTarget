@@ -117,6 +117,8 @@ async def _fetch_calendar(
             "monitored": not item.get("paused", False),
             "series": {
                 "id": series_id,
+                "images": build_sonarr_images(series_id),
+                "remotePoster": build_sonarr_images(series_id)[0]["remoteUrl"],
                 "title": item.get("showName", "Unknown"),
                 "status": "continuing",
                 "year": item.get("year", 0),

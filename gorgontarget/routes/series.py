@@ -16,11 +16,12 @@ from pydantic import AliasChoices, BaseModel, Field, PositiveInt
 from ..backend import api, config, request, series_id, slug_for, slug_of
 from ..client import MedusaClient
 from ..translator import MedusaTranslator
-from ..utils import apply_absolute_urls, build_sonarr_images, get_medusa_key
+from ..utils import build_sonarr_images, cover_key, get_medusa_key
 from .library import profiles, quality, roots
 
 router = APIRouter()
 auth = Depends(get_medusa_key)
+cover_auth = Depends(cover_key)
 
 
 INDEXERS = {1: "tvdb", 3: "tvmaze", 4: "tmdb", 10: "imdb"}
@@ -165,19 +166,19 @@ def translate(show, available):
         rootFolderPath=cfg.get("rootDir") or ntpath.dirname(obj["path"] or ""),
         seasonFolder=cfg.get("seasonFolders", False),
         images=build_sonarr_images(sid),
-        remotePoster=f"/mediacover/{sid}/poster-500.jpg",
+        remotePoster=build_sonarr_images(sid)[0]["remoteUrl"],
     )
     return _normalize_series(obj, show)
 
 
 @router.get("/api/v3/mediacover/{series_id}/{asset_file}")
 @router.get("/mediacover/{series_id}/{asset_file}")
-async def get_media_cover(series_id: int, asset_file: str, key: str = auth):
+async def get_media_cover(series_id: int, asset_file: str, key: str = cover_auth):
     asset = asset_file.split("-")[0].split(".")[0]
     if asset not in {"poster", "banner", "fanart"}:
         raise HTTPException(404, "Unknown artwork")
     r = await request(key, "GET", f"/api/v2/series/{slug_for(key, series_id)}/asset/{asset}")
-    return Response(r.content, media_type=r.headers.get("content-type", "image/jpeg"))
+    return Response(r.content, media_type=r.headers.get("content-type", "image/jpeg"), headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
 
 
 async def core_all_series(api_key):
@@ -199,9 +200,7 @@ async def core_all_series(api_key):
 @router.get("/api/v3/series")
 async def get_all_series_v2(request: Request, tvdbId: int | None = None, key: str = auth):
     rows = await core_all_series(key)
-    return apply_absolute_urls(
-        [r for r in rows if tvdbId is None or tvdbId == r["tvdbId"]], request
-    )
+    return [r for r in rows if tvdbId is None or tvdbId == r["tvdbId"]]
 
 
 @router.get("/api/v3/series/lookup")
@@ -240,13 +239,13 @@ async def series_lookup(request: Request, term: str, language: str = "", key: st
                 seasons=[],
             )
         )
-    return apply_absolute_urls(result, request)
+    return result
 
 
 @router.get("/api/v3/series/{id}")
 async def get_single_series(request: Request, id: int, key: str = auth):
     show = await MedusaClient(key).get_series_by_id(id)
-    return apply_absolute_urls(translate(show, profiles(key, await config(key), [show])), request)
+    return translate(show, profiles(key, await config(key), [show]))
 
 
 @router.get("/api/v3/series/{series_id}/folder")

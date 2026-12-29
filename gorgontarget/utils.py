@@ -5,11 +5,13 @@ import tempfile
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Optional
 
 import httpx
-from fastapi import Header, HTTPException, Query, Request, status
+from fastapi import Header, HTTPException, Query, Request
 
+from .artwork import artwork_context, origin_for, resolve_ticket
+from .artwork import build_sonarr_images as build_sonarr_images
 from .settings import settings
 
 # Determine log path - use /tmp/ as a safe, writable location
@@ -19,7 +21,9 @@ log_path = str(Path(tempfile.gettempdir()) / "gorgontarget.log")
 try:
     # Use RotatingFileHandler to keep logs manageable and prevent truncation
     # Max size: 5MB, Keep: 3 files
-    file_handler = RotatingFileHandler(log_path, maxBytes=5 * 1024 * 1024, backupCount=3)
+    file_handler = RotatingFileHandler(
+        log_path, maxBytes=5 * 1024 * 1024, backupCount=3
+    )
 
     logging.basicConfig(
         level=logging.INFO,
@@ -51,18 +55,49 @@ async def get_async_client() -> httpx.AsyncClient:
 
 # Authentication
 async def get_medusa_key(
+    request: Request,
     x_api_key: Optional[str] = Header(None),
     apikey: Optional[str] = Query(None),
     api_key: Optional[str] = Query(None),
-) -> str:
-    resolved_key = x_api_key or apikey or api_key
+):
+    key = next(
+        (
+            candidate
+            for candidate in (x_api_key, apikey, api_key)
+            if candidate and candidate.strip()
+        ),
+        None,
+    )
+    if not key:
+        raise HTTPException(status_code=401, detail="Missing API Key")
+    token = artwork_context.set((key, origin_for(request)))
+    try:
+        yield key
+    finally:
+        artwork_context.reset(token)
 
-    if not resolved_key or not resolved_key.strip():
-        logger.debug("DEBUG: get_medusa_key missing key")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing API Key context."
-        )
-    return resolved_key
+
+async def cover_key(
+    series_id: int,
+    asset_file: str,
+    ticket: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Header(None),
+    apikey: Optional[str] = Query(None),
+    api_key: Optional[str] = Query(None),
+):
+    key = next(
+        (
+            candidate
+            for candidate in (x_api_key, apikey, api_key)
+            if candidate and candidate.strip()
+        ),
+        None,
+    )
+    if key:
+        return key
+    if ticket:
+        return resolve_ticket(ticket, series_id, asset_file.split("-")[0].split(".")[0])
+    raise HTTPException(status_code=401, detail="Missing API Key")
 
 
 def medusa_headers(api_key: str) -> dict:
@@ -83,15 +118,6 @@ def format_date_to_iso(date_str: Optional[str]) -> Optional[str]:
         return date_str
 
 
-def build_sonarr_images(series_id: int, api_key: str = "") -> List[Dict[str, str]]:
-
-    return [
-        {"coverType": "poster", "url": f"/mediacover/{series_id}/poster-500.jpg"},
-        {"coverType": "banner", "url": f"/mediacover/{series_id}/banner-500.jpg"},
-        {"coverType": "fanart", "url": f"/mediacover/{series_id}/fanart-500.jpg"},
-    ]
-
-
 def extract_clean_integer_id(show_node: dict) -> int:
     raw_id = show_node.get("id")
     if isinstance(raw_id, dict):
@@ -105,44 +131,15 @@ def extract_clean_integer_id(show_node: dict) -> int:
 def extract_clean_year(show_node: dict) -> int:
     raw_year = show_node.get("year") or show_node.get("startYear")
     if isinstance(raw_year, dict):
-        raw_year = raw_year.get("year") or raw_year.get("value") or list(raw_year.values())[0]
+        raw_year = (
+            raw_year.get("year") or raw_year.get("value") or list(raw_year.values())[0]
+        )
     try:
         if raw_year is not None:
             return int(raw_year)
     except (ValueError, TypeError):
         pass
     return 0
-
-
-def apply_absolute_urls(data: Any, request: Request) -> Any:
-    from copy import deepcopy
-
-    data = deepcopy(data)
-    base_url = str(request.base_url).rstrip("/")
-
-    def _fix_item(item: dict):
-        if "images" in item:
-            for img in item["images"]:
-                if "url" in img and not img["url"].startswith("http"):
-                    path = img["url"].lstrip("/")
-                    img["url"] = f"{base_url}/{path}"
-                if "remoteUrl" in img and not img["remoteUrl"].startswith("http"):
-                    path_rem = img["remoteUrl"].lstrip("/")
-                    img["remoteUrl"] = f"{base_url}/{path_rem}"
-        if (
-            "remotePoster" in item
-            and item["remotePoster"]
-            and not item["remotePoster"].startswith("http")
-        ):
-            path_post = item["remotePoster"].lstrip("/")
-            item["remotePoster"] = f"{base_url}/{path_post}"
-        return item
-
-    if isinstance(data, list):
-        return [_fix_item(item) for item in data]
-    elif isinstance(data, dict):
-        return _fix_item(data)
-    return data
 
 
 def parse_date(date_int: int) -> str:

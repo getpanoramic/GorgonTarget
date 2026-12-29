@@ -1,7 +1,7 @@
 from typing import Any, Dict
 
 from .models import SonarrEpisode
-from .utils import format_date_to_iso
+from .utils import build_sonarr_images, format_date_to_iso
 
 
 class MedusaTranslator:
@@ -115,24 +115,8 @@ class MedusaTranslator:
             else medusa_show.get("year", 0),
             "path": config.get("location", ""),
             "monitored": not config.get("paused", False),
-            "images": [
-                {
-                    "coverType": "poster",
-                    "url": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
-                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
-                },
-                {
-                    "coverType": "banner",
-                    "url": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg",
-                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/banner-500.jpg",
-                },
-                {
-                    "coverType": "fanart",
-                    "url": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg",
-                    "remoteUrl": f"/api/v3/mediacover/{medusa_id}/fanart-500.jpg",
-                },
-            ],
-            "remotePoster": f"/api/v3/mediacover/{medusa_id}/poster-500.jpg",
+            "images": build_sonarr_images(medusa_id),
+            "remotePoster": build_sonarr_images(medusa_id)[0]["remoteUrl"],
             "seasons": seasons,
             "statistics": {
                 "seasonCount": len(seasons),
@@ -198,7 +182,7 @@ class MedusaTranslator:
                 "status": "continuing",
                 "ended": False,
                 "year": 2026,
-                "images": [],
+                "images": build_sonarr_images(series_id),
                 "originalLanguage": {"id": 1, "name": "English"},
                 "seasons": [],
                 "genres": [],
@@ -214,7 +198,7 @@ class MedusaTranslator:
                     "percentOfEpisodes": 0.0,
                 },
             },
-            "images": [],
+            "images": build_sonarr_images(series_id),
         }
 
         # 4. Populate episodeFile if applicable

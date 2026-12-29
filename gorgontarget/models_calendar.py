@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class CalendarEpisodeFile(BaseModel):
@@ -27,7 +27,11 @@ class CalendarSeries(BaseModel):
     overview: Optional[str] = None
     network: Optional[str] = None
     airTime: Optional[str] = None
-    images: Optional[List[Dict[str, Any]]] = None
+    images: list[dict] = Field(default_factory=list)
+    seasons: list[dict] = Field(default_factory=list)
+    genres: list[str] = Field(default_factory=list)
+    tags: list[int] = Field(default_factory=list)
+    remotePoster: Optional[str] = None
     year: int
     path: Optional[str] = None
     qualityProfileId: Optional[int] = None
@@ -36,8 +40,6 @@ class CalendarSeries(BaseModel):
     tvdbId: Optional[int] = None
     firstAired: Optional[str] = None
     seriesType: Optional[str] = None
-    genres: Optional[List[str]] = None
-    tags: Optional[List[int]] = None
     added: Optional[str] = None
 
 
