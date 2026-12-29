@@ -9,12 +9,18 @@ from .routes import (
     command,
     config,
     episodes,
+    fileedit,
     history,
     hub,
+    imports,
     library,
+    providers,
     queue,
+    rename,
+    seasonpass,
     series,
     system,
+    wanted,
 )
 from .utils import logger
 
@@ -79,6 +85,12 @@ app.include_router(config.router)
 app.include_router(queue.router)
 app.include_router(calendar.router)
 app.include_router(hub.router)
+app.include_router(imports.router)
+app.include_router(wanted.router)
+app.include_router(providers.router)
+app.include_router(fileedit.router)
+app.include_router(rename.router)
+app.include_router(seasonpass.router)
 
 
 @app.get("/")

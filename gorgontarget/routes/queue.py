@@ -2,9 +2,11 @@
 
 import re
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict
 
 from ..backend import api, config, one, series_id, stable
 from ..settings import settings
@@ -13,6 +15,12 @@ from .episodes import episode_id
 
 router = APIRouter(prefix="/api/v3")
 auth = Depends(get_medusa_key)
+
+
+class QueueBulk(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[int] | None = None
 
 
 @asynccontextmanager
@@ -76,6 +84,25 @@ async def snapshot(client):
     return rows
 
 
+async def annotate(key, rows):
+    """Attach series/episode identifiers from Medusa history to matching rows."""
+    if not rows:
+        return rows
+    history = await api(key, "GET", "history", params={"compact": "true", "limit": 500})
+    hashes = {r["downloadId"]: r for r in rows}
+    for group in history:
+        for event in group.get("rows", []):
+            row = hashes.get((event.get("infoHash") or "").lower())
+            if row and event.get("showSlug"):
+                sid = series_id(event["showSlug"])
+                row.update(
+                    seriesId=sid,
+                    episodeId=episode_id(sid, event["season"], event["episode"]),
+                    seasonNumber=event["season"],
+                )
+    return rows
+
+
 @router.get("/queue")
 async def queue(
     page: int = Query(1, ge=1),
@@ -95,18 +122,7 @@ async def queue(
     if protocol:
         rows = [r for r in rows if r["protocol"] == protocol.lower()]
     if rows:
-        history = await api(key, "GET", "history", params={"compact": "true", "limit": 500})
-        hashes = {r["downloadId"]: r for r in rows}
-        for group in history:
-            for event in group.get("rows", []):
-                row = hashes.get((event.get("infoHash") or "").lower())
-                if row and event.get("showSlug"):
-                    sid = series_id(event["showSlug"])
-                    row.update(
-                        seriesId=sid,
-                        episodeId=episode_id(sid, event["season"], event["episode"]),
-                        seasonNumber=event["season"],
-                    )
+        rows = await annotate(key, rows)
     if seriesIds:
         rows = [r for r in rows if r.get("seriesId") in seriesIds]
     if not includeUnknownSeriesItems:
@@ -121,6 +137,27 @@ async def queue(
     )
 
 
+@router.get("/queue/details")
+async def queue_details(
+    seriesId: int | None = None,
+    episodeIds: list[int] | None = Query(None),
+    includeSeries: bool = False,
+    includeEpisode: bool = False,
+    key: str = auth,
+):
+    if includeSeries or includeEpisode:
+        raise HTTPException(
+            501, "Embedding series and episode resources is not supported by this adapter"
+        )
+    async with session(key) as client:
+        rows = await annotate(key, await snapshot(client))
+    if seriesId is not None:
+        rows = [r for r in rows if r.get("seriesId") == seriesId]
+    if episodeIds:
+        rows = [r for r in rows if r.get("episodeId") in episodeIds]
+    return rows
+
+
 @router.get("/queue/status")
 async def queue_status(key: str = auth):
     async with session(key) as client:
@@ -131,6 +168,43 @@ async def queue_status(key: str = auth):
         errors=any(r["status"] == "failed" for r in rows),
         warnings=False,
     )
+
+
+@router.delete("/queue/bulk", status_code=204)
+async def delete_queue_bulk(
+    body: QueueBulk,
+    block: bool = False,
+    blocklist: bool = False,
+    removeFromClient: bool = True,
+    changeCategory: bool = False,
+    skipRedownload: bool = False,
+    key: str = auth,
+):
+    if block or blocklist or changeCategory or skipRedownload or not removeFromClient:
+        raise HTTPException(501, "Only removal from the client without deleting files is supported")
+    if not body.ids:
+        raise HTTPException(400, "A non-empty list of queue IDs is required")
+    wanted = sorted(set(body.ids))
+    async with session(key) as client:
+        rows = await snapshot(client)
+        found: dict[int, list[dict]] = {}
+        for row in rows:
+            if row["id"] in wanted:
+                found.setdefault(row["id"], []).append(row)
+        ambiguous = [i for i in wanted if len(found.get(i, ())) > 1]
+        if ambiguous:
+            raise HTTPException(409, f"Ambiguous queue ID: {ambiguous}")
+        missing = [i for i in wanted if i not in found]
+        if missing:
+            raise HTTPException(404, f"Queue IDs not found: {missing}")
+        hashes = "|".join(found[i][0]["downloadId"] for i in wanted)
+        res = await client.post("torrents/delete", data={"hashes": hashes, "deleteFiles": "false"})
+        res.raise_for_status()
+        remaining = {r["id"] for r in await snapshot(client)}
+        still_present = [i for i in wanted if i in remaining]
+        if still_present:
+            raise HTTPException(502, f"Removal not confirmed: {still_present}")
+    return Response(status_code=204)
 
 
 @router.delete("/queue/{id}", status_code=204)
@@ -158,3 +232,18 @@ async def delete_queue_item(
         if any(r["id"] == id for r in await snapshot(client)):
             raise HTTPException(502, "Removal not confirmed")
     return Response(status_code=204)
+
+
+@router.post("/queue/grab/bulk")
+async def grab_queue_bulk(body: QueueBulk, key: str = auth):
+    raise HTTPException(501, "qBittorrent cannot grab pending releases")
+
+
+@router.post("/queue/grab/{id}")
+async def grab_queue_item(id: int, key: str = auth):
+    raise HTTPException(501, "qBittorrent cannot grab pending releases")
+
+
+@router.post("/release/push")
+async def release_push(payload: Any = Body(default=None), key: str = auth):
+    raise HTTPException(501, "External release ingestion is not supported")

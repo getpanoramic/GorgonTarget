@@ -6,6 +6,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 
+from ..backend import stable
 from ..client import MedusaClient
 from ..utils import (
     async_client,
@@ -33,206 +34,6 @@ async def get_languages():
     ]
 
 
-@router.get("/api/v3/wanted/cutoff")
-async def get_wanted_cutoff(page: int = Query(1), pageSize: int = Query(50)):
-    return {
-        "page": page,
-        "pageSize": pageSize,
-        "sortKey": None,
-        "sortDirection": "default",
-        "totalRecords": 1,
-        "records": [
-            {
-                "id": 1,
-                "seriesId": 1,
-                "tvdbId": 1,
-                "episodeFileId": 1,
-                "seasonNumber": 1,
-                "episodeNumber": 1,
-                "title": None,
-                "airDate": None,
-                "airDateUtc": None,
-                "lastSearchTime": None,
-                "runtime": 1,
-                "finaleType": None,
-                "overview": None,
-                "episodeFile": {
-                    "id": 1,
-                    "seriesId": 1,
-                    "seasonNumber": 1,
-                    "relativePath": None,
-                    "path": None,
-                    "size": 1,
-                    "dateAdded": "2026-07-23T17:24:40.705Z",
-                    "sceneName": None,
-                    "releaseGroup": None,
-                    "languages": [{"id": 1, "name": None}],
-                    "quality": {
-                        "quality": {"id": 1, "name": None, "source": "unknown", "resolution": 1},
-                        "revision": {"version": 1, "real": 1, "isRepack": True},
-                    },
-                    "customFormats": [
-                        {
-                            "id": 1,
-                            "name": "Custom Format",
-                            "includeCustomFormatWhenRenaming": True,
-                            "specifications": [
-                                {
-                                    "id": 1,
-                                    "name": "Custom Spec",
-                                    "implementation": "CustomSpec",
-                                    "implementationName": "CustomSpec",
-                                    "infoLink": None,
-                                    "negate": True,
-                                    "required": True,
-                                    "fields": [
-                                        {
-                                            "order": 1,
-                                            "name": "field1",
-                                            "label": "Field 1",
-                                            "unit": None,
-                                            "helpText": None,
-                                            "helpTextWarning": None,
-                                            "helpLink": None,
-                                            "value": "val",
-                                            "type": "string",
-                                            "advanced": True,
-                                            "selectOptions": [],
-                                            "selectOptionsProviderAction": None,
-                                            "section": None,
-                                            "hidden": None,
-                                            "privacy": "normal",
-                                            "placeholder": None,
-                                            "isFloat": False,
-                                        }
-                                    ],
-                                    "presets": [],
-                                }
-                            ],
-                        }
-                    ],
-                    "customFormatScore": 1,
-                    "indexerFlags": None,
-                    "releaseType": "unknown",
-                    "mediaInfo": {
-                        "id": 1,
-                        "audioBitrate": 1,
-                        "audioChannels": 1,
-                        "audioCodec": None,
-                        "audioLanguages": None,
-                        "audioStreamCount": 1,
-                        "videoBitDepth": 1,
-                        "videoBitrate": 1,
-                        "videoCodec": None,
-                        "videoFps": 1,
-                        "videoDynamicRange": None,
-                        "videoDynamicRangeType": None,
-                        "resolution": None,
-                        "runTime": None,
-                        "scanType": None,
-                        "subtitles": None,
-                    },
-                    "qualityCutoffNotMet": True,
-                },
-                "hasFile": True,
-                "monitored": True,
-                "absoluteEpisodeNumber": None,
-                "sceneAbsoluteEpisodeNumber": None,
-                "sceneEpisodeNumber": None,
-                "sceneSeasonNumber": None,
-                "unverifiedSceneNumbering": True,
-                "endTime": None,
-                "grabDate": None,
-                "series": {
-                    "id": 1,
-                    "title": None,
-                    "alternateTitles": [
-                        {
-                            "title": None,
-                            "seasonNumber": None,
-                            "sceneSeasonNumber": None,
-                            "sceneOrigin": None,
-                            "comment": None,
-                        }
-                    ],
-                    "sortTitle": None,
-                    "status": "continuing",
-                    "ended": True,
-                    "profileName": None,
-                    "overview": None,
-                    "nextAiring": None,
-                    "previousAiring": None,
-                    "network": None,
-                    "airTime": None,
-                    "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
-                    "originalLanguage": {"id": 1, "name": None},
-                    "remotePoster": None,
-                    "seasons": [
-                        {
-                            "seasonNumber": 1,
-                            "monitored": True,
-                            "statistics": {
-                                "nextAiring": None,
-                                "previousAiring": None,
-                                "episodeFileCount": 1,
-                                "episodeCount": 1,
-                                "totalEpisodeCount": 1,
-                                "sizeOnDisk": 1,
-                                "releaseGroups": ["string"],
-                                "percentOfEpisodes": 1,
-                            },
-                            "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
-                        }
-                    ],
-                    "year": 1,
-                    "path": None,
-                    "qualityProfileId": 1,
-                    "seasonFolder": True,
-                    "monitored": True,
-                    "monitorNewItems": "all",
-                    "useSceneNumbering": True,
-                    "runtime": 1,
-                    "tvdbId": 1,
-                    "tvRageId": 1,
-                    "tvMazeId": 1,
-                    "tmdbId": 1,
-                    "firstAired": None,
-                    "lastAired": None,
-                    "seriesType": "standard",
-                    "cleanTitle": None,
-                    "imdbId": None,
-                    "titleSlug": None,
-                    "rootFolderPath": None,
-                    "folder": None,
-                    "certification": None,
-                    "genres": ["string"],
-                    "tags": [1],
-                    "added": "2026-07-23T17:24:40.705Z",
-                    "addOptions": {
-                        "ignoreEpisodesWithFiles": True,
-                        "ignoreEpisodesWithoutFiles": True,
-                        "monitor": "unknown",
-                        "searchForMissingEpisodes": True,
-                        "searchForCutoffUnmetEpisodes": True,
-                    },
-                    "ratings": {"votes": 1, "value": 1},
-                    "statistics": {
-                        "seasonCount": 1,
-                        "episodeFileCount": 1,
-                        "episodeCount": 1,
-                        "totalEpisodeCount": 1,
-                        "sizeOnDisk": 1,
-                        "releaseGroups": ["string"],
-                        "percentOfEpisodes": 1,
-                    },
-                    "episodesChanged": None,
-                },
-                "images": [{"coverType": "unknown", "url": None, "remoteUrl": None}],
-            }
-        ],
-    }
-
-
 @router.get("/api/v3/system/task")
 async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
     client = MedusaClient(api_key)
@@ -241,14 +42,14 @@ async def get_system_tasks(api_key: str = Depends(get_medusa_key)):
 
     return [
         {
-            "id": i + 1,
+            "id": stable(s.get("key") or s.get("name") or f"scheduler:{i}"),
             "name": s.get("name"),
             "taskName": s.get("key"),
             "interval": s.get("cycleTime"),
             "lastExecution": s.get("lastRun"),
             "lastStartTime": s.get("lastRun"),
             "nextExecution": s.get("nextRun"),
-            "lastDuration": "N/A",
+            "lastDuration": s.get("lastDuration"),
         }
         for i, s in enumerate(schedulers)
     ]
@@ -396,118 +197,6 @@ async def get_diskspace(api_key: str = Depends(get_medusa_key)):
     return output
 
 
-@router.get("/api/v3/downloadclient")
-async def get_download_clients(api_key: str = Depends(get_medusa_key)):
-    client = MedusaClient(api_key)
-    config = await client.get_system_config()
-    clients = config.get("clients", {})
-    output = []
-    client_id = 1
-
-    # Torrent Clients
-    torrent = clients.get("torrents", {})
-    if torrent.get("enabled"):
-        method = torrent.get("method")
-        output.append(
-            {
-                "id": client_id,
-                "name": f"{method.capitalize() if method else 'Torrent'} ({torrent.get('host', 'unknown')})",
-                "enable": True,
-                "protocol": "torrent",
-                "implementation": method,
-            }
-        )
-        client_id += 1
-
-    # NZB Clients
-    nzb = clients.get("nzb", {})
-    if nzb.get("enabled"):
-        method = nzb.get("method")
-        if method and method in nzb:
-            details = nzb.get(method, {})
-            output.append(
-                {
-                    "id": client_id,
-                    "name": f"{method.capitalize()} ({details.get('host', 'unknown')})",
-                    "enable": True,
-                    "protocol": "usenet",
-                    "implementation": method,
-                }
-            )
-            client_id += 1
-
-    return output
-
-
-@router.get("/api/v3/downloadclient/schema")
-async def get_download_client_schema(api_key: str = Depends(get_medusa_key)):
-    client = MedusaClient(api_key)
-    config = await client.get_system_config()
-    clients = config.get("clients", {})
-
-    schema = []
-
-    # Define field maps for known implementations
-    field_maps = {
-        "transmission": [
-            {"name": "host", "label": "Host", "type": "string"},
-            {"name": "username", "label": "Username", "type": "string"},
-            {"name": "password", "label": "Password", "type": "password"},
-        ],
-        "sabnzbd": [
-            {"name": "host", "label": "Host", "type": "string"},
-            {"name": "apiKey", "label": "API Key", "type": "string"},
-        ],
-        "nzbget": [
-            {"name": "host", "label": "Host", "type": "string"},
-            {"name": "username", "label": "Username", "type": "string"},
-            {"name": "password", "label": "Password", "type": "password"},
-        ],
-    }
-
-    # Dynamic schema generation based on configured clients
-    torrent = clients.get("torrents", {})
-    if torrent.get("enabled"):
-        method = torrent.get("method")
-        schema.append(
-            {
-                "implementation": method,
-                "name": method.capitalize() if method else "Torrent",
-                "fields": field_maps.get(
-                    method, [{"name": "host", "label": "Host", "type": "string"}]
-                ),
-            }
-        )
-
-    nzb = clients.get("nzb", {})
-    if nzb.get("enabled"):
-        method = nzb.get("method")
-        if method:
-            schema.append(
-                {
-                    "implementation": method,
-                    "name": method.capitalize(),
-                    "fields": field_maps.get(
-                        method, [{"name": "host", "label": "Host", "type": "string"}]
-                    ),
-                }
-            )
-
-    return schema
-
-
-@router.get("/api/v3/indexer")
-async def get_indexers(api_key: str = Depends(get_medusa_key)):
-    # Using your provided providers endpoint
-    res = await async_client.get("/api/v2/providers", headers=medusa_headers(api_key))
-    data = res.json() if res.status_code == 200 else []
-
-    return [
-        {"id": i, "name": idx.get("name", "Indexer"), "enableRss": True}
-        for i, idx in enumerate(data)
-    ]
-
-
 @router.get("/api/v3/log")
 async def get_logs(page: int = 1, pageSize: int = 100, api_key: str = Depends(get_medusa_key)):
     res = await async_client.get(
@@ -540,10 +229,30 @@ async def get_logs(page: int = 1, pageSize: int = 100, api_key: str = Depends(ge
 
 
 @router.get("/api/v3/log/file")
-async def get_log_file(api_key: str = Depends(get_medusa_key)):
-    client = MedusaClient(api_key)
-    log_content = await client.get_raw_logs()
-    return log_content
+async def get_log_files():
+    raise HTTPException(status_code=501, detail="Log file inventory is not available")
+
+
+MEDIA_EXTENSIONS = (
+    ".mkv",
+    ".mp4",
+    ".avi",
+    ".ts",
+    ".m4v",
+    ".mov",
+    ".wmv",
+    ".flv",
+    ".webm",
+    ".mpg",
+    ".mpeg",
+    ".m2ts",
+    ".m4p",
+    ".mp3",
+    ".aac",
+    ".flac",
+    ".ogg",
+    ".mka",
+)
 
 
 @router.get("/api/v3/filesystem")
@@ -566,14 +275,28 @@ async def get_filesystem(
         if "currentPath" in item:
             continue
 
-        is_file = item.get("path", "").endswith((".mkv", ".mp4", ".avi", ".ts"))
+        item_path = item.get("path") or ""
+        name = item.get("name") or ""
+        lower_path = item_path.lower()
+        is_directory = (
+            item.get("isFile") is False
+            or item.get("type") == "dir"
+            or lower_path.endswith(("/", "\\"))
+        )
+        is_file = (not is_directory) and (
+            item.get("isFile") is True
+            or item.get("type") == "file"
+            or lower_path.endswith(MEDIA_EXTENSIONS)
+            or (includeFiles and bool(name))
+        )
+        entry_type = "file" if is_file else "directory"
         formatted_item = {
-            "name": item.get("name"),
-            "path": item.get("path"),
-            "type": "file" if is_file else "directory",
+            "name": name,
+            "path": item_path,
+            "type": entry_type,
         }
 
-        if is_file:
+        if entry_type == "file":
             files.append(formatted_item)
         else:
             directories.append(formatted_item)
