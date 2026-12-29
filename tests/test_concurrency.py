@@ -1,45 +1,55 @@
-import pytest
 import asyncio
-import time
-from unittest.mock import patch, AsyncMock, MagicMock
-from gorgontarget.translator import MedusaTranslator
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
 
 @pytest.mark.asyncio
 async def test_get_episodes_concurrency(async_app_client):
-    # Mock MedusaClient and MedusaTranslator
-    with patch("gorgontarget.routes.episodes.MedusaClient") as mock_client_class, \
-         patch("gorgontarget.routes.episodes.MedusaTranslator") as mock_translator:
-        
-        mock_client = AsyncMock()
-        mock_client_class.return_value = mock_client
-        
-        # Mock get_all_series
-        mock_client.get_all_series.return_value = [
-            {"id": {"tvdb": 1}, "ids": {"tvdb": 1}},
-            {"id": {"tvdb": 2}, "ids": {"tvdb": 2}}
-        ]
-        
-        # Mock get_episodes with a delay
-        async def side_effect(s_id):
-            await asyncio.sleep(0.1)
-            return [{"id": s_id * 10, "season": 1, "episode": 1}]
-        
-        mock_client.get_episodes.side_effect = side_effect
-        
-        # Mock Translator
-        def translate_side_effect(ep, s_id):
-            mock_ep = MagicMock()
-            mock_ep.id = ep["id"]
-            mock_ep.dict.return_value = {"id": ep["id"], "seriesId": s_id}
-            return mock_ep
-        
-        mock_translator.to_sonarr_episode.side_effect = translate_side_effect
-        
-        start_time = time.time()
-        # Call the endpoint
-        response = await async_app_client.get("/api/v3/episode?episodeIds=10&episodeIds=20", headers={"X-Api-Key": "testkey"})
-        end_time = time.time()
-        
-        assert response.status_code == 200
-        # It should take ~0.1s, not 0.2s. 0.15s is a safe threshold.
-        assert end_time - start_time < 0.15
+    started = set()
+    both_started = asyncio.Event()
+
+    async def get_episodes(sid):
+        started.add(sid)
+        if len(started) == 2:
+            both_started.set()
+        await both_started.wait()
+        return [{"id": sid * 10, "season": 1, "episode": 1}]
+
+    medusa_client = AsyncMock()
+    medusa_client.get_all_series.return_value = [
+        {"id": {"tvdb": 1}},
+        {"id": {"tvdb": 2}},
+    ]
+    medusa_client.get_episodes.side_effect = get_episodes
+    medusa_client.__aenter__.return_value = medusa_client
+
+    def to_sonarr_episode(ep, sid=None, *args, **kwargs):
+        if sid is None:
+            sid = args[0] if args else kwargs.get("seriesId", kwargs.get("series_id"))
+        return {"id": ep["id"], "seriesId": sid}
+
+    with (
+        patch(
+            "gorgontarget.routes.episodes.MedusaClient",
+            return_value=medusa_client,
+        ),
+        patch(
+            "gorgontarget.routes.episodes.MedusaTranslator.to_sonarr_episode",
+            side_effect=to_sonarr_episode,
+        ),
+    ):
+        response = await asyncio.wait_for(
+            async_app_client.get(
+                "/api/v3/episode?episodeIds=10&episodeIds=20",
+                headers={"X-Api-Key": "testkey"},
+            ),
+            timeout=5,
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    episodes = payload["episodes"] if isinstance(payload, dict) else payload
+    assert {ep["id"] for ep in episodes} == {10, 20}
+    assert medusa_client.get_episodes.await_count == 2
+    assert {call.args[0] for call in medusa_client.get_episodes.await_args_list} == {1, 2}
