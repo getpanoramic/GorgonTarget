@@ -216,12 +216,16 @@ async def execute_command(command: dict, key: str = auth):
             )
             data = decode(response)
             row["responses"].append(response.status_code)
-            expected = (
-                202
-                if path.startswith("search/") or path == "recommended/trakt"
-                else 201
-            )
-            if response.status_code != expected:
+            if path.startswith("search/") or path == "recommended/trakt":
+                accepted = (202,)
+            elif path == "system/operation" and payload.get("type") == "FORCEADH":
+                # The download-handler refresh is fire-and-forget; Medusa
+                # versions answer 200/201/202. Other system operations
+                # (e.g. CHECKFORUPDATE) keep the strict 201-only check.
+                accepted = (200, 201, 202)
+            else:
+                accepted = (201,)
+            if response.status_code not in accepted:
                 raise HTTPException(502, "Unexpected response to Medusa command")
             if path == "postprocess":
                 if not isinstance(data, dict) or data.get("status") != "success":

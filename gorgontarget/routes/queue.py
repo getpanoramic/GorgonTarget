@@ -206,7 +206,9 @@ async def queue_status(key: str = auth):
     return dict(
         totalCount=len(rows),
         count=len(rows),
-        errors=any(r.get("status") == "failed" for r in rows),
+        # Failed rows carry trackedDownloadStatus "error" in both the Medusa
+        # and qBittorrent adapters; surface errors from that single signal.
+        errors=any(r.get("trackedDownloadStatus") == "error" for r in rows),
         warnings=False,
     )
 
